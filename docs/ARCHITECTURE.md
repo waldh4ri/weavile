@@ -132,6 +132,8 @@ flowchart TD
 - Since Linux 5.13 (commit `6c0912739699`, "ext4: wipe ext4_dir_entry2 upon file deletion"), `ext4_generic_delete_entry` **zeros the deleted directory entry** when coalescing `rec_len`, making JBD2 mining essential for recovering deleted filenames on recent kernels.
 - Because JBD2 is a fixed-size ring buffer of 4 KiB blocks, retention depends on journal size vs. server write rate (300/300 deleted filenames recovered on a 512 MiB journal vs. 0/500 after 150k creations wrapped a 64 MiB journal). For guaranteed multi-week change retention on busy fleets, pair Weavile's 1-shot triage with proactive host logging (`fanotify` `FAN_MARK_FILESYSTEM` + `FAN_REPORT_DFID_NAME`, or eBPF VFS/LSM telemetry).
 
+- The same ring bounds `--extents-out`. On a 512 MiB filesystem with a 16 MiB journal, all 200 deleted files came back intact right after deletion and 171 of 200 after 300 later transactions; after 600 their inode copies were gone. On ext4 the leaf blocks then come from the disk itself (`extent_block_disk`), so only the inode copy has to survive; ext3's zeroed indirect blocks have no such fallback. Every ext4 file with `blocks_in_use` at 0 came back intact.
+
 ### 3.4 What a Raw Scan Cannot See Yet
 Weavile reads what is on the disk. On a live host, the last seconds of activity may still be in memory only: with delayed allocation a new file's data and size (`i_disksize`) reach the disk at writeback, `lazytime` keeps timestamps in memory for up to 24 hours, and the journal commits every 5 seconds (`commit=N` to change it). Weavile is meant for hosts where the activity of interest is older than that; `--sync` flushes the filesystem first, for the fullest data.
 

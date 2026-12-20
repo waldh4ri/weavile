@@ -32,7 +32,7 @@ def test_degenerate_and_saved_corpus_inputs(built_binaries, tmp_path: Path):
         for sample in sorted(CORPUS_DIR.glob("*.img")):
             p = run_cmd([
                 str(built_binaries["asan"]), "--device", str(sample),
-                "--max-mem-mb", "64", "-o", "/dev/null", "--events-out", "/dev/null",
+                "--max-mem-mb", "64", "-o", "/dev/null", "--events-out", "/dev/null", "--extents-out", "/dev/null",
             ], check=False, timeout=10)
             assert_clean_run(p, allow_nonzero=True)
 
@@ -76,6 +76,6 @@ def test_adversarial_mutation_fuzz_150_cases(built_binaries, tmp_path: Path):
         fuzz_path.write_bytes(buf)
         p = run_cmd([
             str(built_binaries["asan"]), "--device", str(fuzz_path),
-            "--max-mem-mb", "128", "-o", "/dev/null", "--events-out", "/dev/null",
+            "--max-mem-mb", "128", "-o", "/dev/null", "--events-out", "/dev/null", "--extents-out", "/dev/null",
         ], check=False, timeout=8)
         assert_clean_run(p, allow_nonzero=True)

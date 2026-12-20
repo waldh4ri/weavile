@@ -128,6 +128,7 @@ def be64(b, o):
 
 EXT4_SUPER_MAGIC = 0xEF53
 EXT4_COMPAT_HAS_JOURNAL = 0x0004
+EXT4_COMPAT_RESIZE_INODE = 0x0010
 EXT4_COMPAT_SPARSE_SUPER2 = 0x0200
 EXT4_COMPAT_FAST_COMMIT = 0x0400
 EXT4_COMPAT_ORPHAN_FILE = 0x1000
@@ -160,10 +161,12 @@ EXT4_RO_COMPAT_SPARSE_SUPER = 0x0001
 EXT4_RO_COMPAT_HUGE_FILE = 0x0008
 EXT4_RO_COMPAT_GDT_CSUM = 0x0010
 EXT4_RO_COMPAT_QUOTA = 0x0100
+EXT4_RO_COMPAT_BIGALLOC = 0x0200
 EXT4_RO_COMPAT_METADATA_CSUM = 0x0400
 EXT4_RO_COMPAT_PROJECT = 0x2000
 
 EXT4_BG_INODE_UNINIT = 0x0001
+EXT4_BG_BLOCK_UNINIT = 0x0002
 EXT4_IMMUTABLE_FL = 0x00000010
 EXT4_APPEND_FL = 0x00000020
 EXT4_ENCRYPT_FL = 0x00000800
@@ -692,16 +695,59 @@ class Ext4Super(object):
 
 
 class Ext4GroupDesc(object):
-    __slots__ = ("inode_bitmap", "inode_table", "itable_unused", "free_inodes",
+    __slots__ = ("block_bitmap", "inode_bitmap", "inode_table", "itable_unused", "free_inodes",
                  "flags", "bmp_idx")
 
     def __init__(self):
+        self.block_bitmap = 0
         self.inode_bitmap = 0
         self.inode_table = 0
         self.itable_unused = 0
         self.free_inodes = 0
         self.flags = 0
         self.bmp_idx = BMP_NONE
+
+
+def super_string(raw, off, n):
+    s = bytes(raw[off:off + n])
+    end = s.find(b"\x00")
+    return s if end < 0 else s[:end]
+
+
+def super_time(raw, lo, hi):
+    # Seconds with the 8 high bits ext4 keeps elsewhere (fs/ext4/super.c: ext4_get_tstamp)
+    return le32(raw, lo) | (bytearray(raw[hi:hi + 1])[0] << 32)
+
+
+class FsHistory(object):
+    pass
+
+
+def parse_history(raw):
+    # The superblock's record of the filesystem's life (include/linux/ext4.h: struct ext4_super_block)
+    h = FsHistory()
+    h.mount_time = super_time(raw, 0x2C, 0x275)
+    h.write_time = super_time(raw, 0x30, 0x274)
+    h.mount_count = le16(raw, 0x34)
+    h.state = le16(raw, 0x3A)
+    h.check_time = super_time(raw, 0x40, 0x277)
+    h.uuid = bytes(raw[0x68:0x78])
+    h.label = super_string(raw, 0x78, 16)
+    h.last_mounted = super_string(raw, 0x88, 64)
+    h.mkfs_time = super_time(raw, 0x108, 0x276)
+    h.kbytes_written = le32(raw, 0x178) | (le32(raw, 0x17C) << 32)
+    h.error_count = le32(raw, 0x194)
+    h.first_error_time = super_time(raw, 0x198, 0x278)
+    h.first_error_ino = le32(raw, 0x19C)
+    h.first_error_block = le32(raw, 0x1A0) | (le32(raw, 0x1A4) << 32)
+    h.first_error_func = super_string(raw, 0x1A8, 32)
+    h.first_error_line = le32(raw, 0x1C8)
+    h.last_error_time = super_time(raw, 0x1CC, 0x279)
+    h.last_error_ino = le32(raw, 0x1D0)
+    h.last_error_line = le32(raw, 0x1D4)
+    h.last_error_block = le32(raw, 0x1D8) | (le32(raw, 0x1DC) << 32)
+    h.last_error_func = super_string(raw, 0x1E0, 32)
+    return h
 
 
 def parse_super(dev, raw):
@@ -739,6 +785,13 @@ def parse_super(dev, raw):
         sb.csum_seed = le32(raw, 0x270)
     else:
         sb.csum_seed = crc32c(0xFFFFFFFF, raw[0x68:0x78], 16)
+    sb.first_ino = EXT4_FIRST_USER_INO if le32(raw, 0x4C) == 0 else le32(raw, 0x54)
+    sb.cluster_bits = 0
+    if sb.ro_compat & EXT4_RO_COMPAT_BIGALLOC:
+        log_cs = le32(raw, 0x1C)
+        if log_cs > log_bs and log_cs - log_bs < 32:
+            sb.cluster_bits = log_cs - log_bs
+    sb.history = parse_history(raw)
     sb.desc_size = 32
     if sb.incompat & EXT4_INCOMPAT_64BIT:
         sb.desc_size = le16(raw, 0xFE)
@@ -864,6 +917,10 @@ class Context(object):
         self.mem_peak = 0
         self.mem_limit = 512 * MIB
         self.mem_exceeded = False
+        self.map_files = 0
+        self.map_rows = 0
+        self.map_unresolved = 0
+        self.reserved_data = []
 
 
 # ---------------------------------------------------------------- inode slots
@@ -1682,6 +1739,7 @@ def read_raw_inode(c, ino):
 def parse_desc(sb, d, stale):
     wide = sb.desc_size >= 64
     gd = Ext4GroupDesc()
+    gd.block_bitmap = le32(d, 0) | ((le32(d, 0x20) << 32) if wide else 0)
     gd.inode_bitmap = le32(d, 4) | ((le32(d, 0x24) << 32) if wide else 0)
     gd.inode_table = le32(d, 8) | ((le32(d, 0x28) << 32) if wide else 0)
     if not stale:
@@ -2513,6 +2571,14 @@ EVENT_NAMES = [b"DIR_ENTRY_LOGGED", b"DIR_ENTRY_UNLINKED",
 LOG_INODES = 0
 LOG_DIR_SEED = 1
 LOG_DIR_INO = 2
+LOG_OTHER = 3
+SRC_INODE = 0
+SRC_EXTENT_BLOCK = 1
+SRC_EXTENT_BLOCK_NOCSUM = 2
+SRC_INDIRECT_BLOCK = 3
+SRC_EXTENT_BLOCK_DISK = 4
+SRC_UNRESOLVED = 5
+MAP_SOURCES = [b"inode", b"extent_block", b"extent_block_nocsum", b"indirect_block", b"extent_block_disk", b"unresolved"]
 
 
 class DirOwner(object):
@@ -2543,7 +2609,7 @@ class JName(object):
 
 
 class HistInode(object):
-    __slots__ = ("ino", "first_tx", "end_tx", "prev", "slot")
+    __slots__ = ("ino", "first_tx", "end_tx", "prev", "slot", "map")
 
     def __init__(self, ino, first_tx, end_tx, prev, slot):
         self.ino = ino
@@ -2551,6 +2617,71 @@ class HistInode(object):
         self.end_tx = end_tx
         self.prev = prev
         self.slot = slot
+        self.map = None
+
+
+class HistMap(object):
+    # The newest logged copy of a file's block map: the root of its extent tree, or its 15 block pointers
+    __slots__ = ("size", "tx", "iflags", "iblock")
+
+
+class MapRow(object):
+    __slots__ = ("phys", "in_use", "hist", "logical", "len", "source", "unwritten")
+
+    def __init__(self, phys, hist, logical, length, source, unwritten):
+        self.phys = phys
+        self.in_use = -1
+        self.hist = hist
+        self.logical = logical
+        self.len = length
+        self.source = source
+        self.unwritten = unwritten
+
+
+def could_be_tree_block(sb, d):
+    bs = sb.block_size
+    if le16(d, 0) == EXT4_EXT_MAGIC:
+        n = le16(d, 2)
+        mx = le16(d, 4)
+        if mx == (bs - 12) // 12 and le16(d, 6) <= 4 and 0 < n <= mx:
+            return True
+    words = struct.unpack_from("<%dI" % (bs // 4), d, 0)
+    return max(words) < sb.blocks_count and any(words)
+
+
+class MapNode(object):
+    # A tree block to look for in the journal: an extent node of depth `level`, or an indirect block of that level
+    __slots__ = ("blk", "hist", "logical", "level", "best", "indirect")
+
+    def __init__(self, blk, hist, logical, level, indirect):
+        self.blk = blk
+        self.hist = hist
+        self.logical = logical
+        self.level = level
+        self.best = None
+        self.indirect = indirect
+
+
+def block_map_used(sb, raw):
+    # Does this copy of an inode still say where its data is? Deleting a file first sets its size to 0
+    # (fs/ext4/inode.c: ext4_evict_inode), then frees its blocks and zeroes their addresses.
+    fl = le32(raw, 0x20)
+    if (fl & EXT4_INLINE_DATA_FL) or inode_isize(sb, raw) == 0:
+        return False
+    if not (fl & EXT4_EXTENTS_FL):
+        return any(le32(raw, 0x28 + i * 4) != 0 for i in xrange(15))
+    n = le16(raw, 0x2A)
+    depth = le16(raw, 0x2E)
+    if le16(raw, 0x28) != EXT4_EXT_MAGIC or n > 4 or depth > 5:
+        return False
+    for i in xrange(n):
+        e = 0x28 + 12 + i * 12
+        if depth > 0:
+            if le32(raw, e + 4) | le16(raw, e + 8):
+                return True
+        elif (le32(raw, e + 8) | le16(raw, e + 6)) and le16(raw, e + 4):
+            return True
+    return False
 
 
 class JEvent(object):
@@ -2629,6 +2760,10 @@ class JScan(object):
         self.itab_crcs = {}
         self.live_names = []
         self.live_map = {}
+        self.want_maps = False
+        self.other = []
+        self.maps = []
+        self.rows = []
         self.cur = []
         self.removed = []
         self.dir = None
@@ -2858,12 +2993,34 @@ class JScan(object):
                 h.slot.symlink = sym
             if dtime != 0:
                 h.slot.dtime = dtime
+            if self.want_maps and (mode & 0xF000) == MODE_REG:
+                self.keep_map(h, raw)
         if not changed or is_special_inode(sb, ino, W_FL_EA_INODE if (le32(raw, 0x20) & EXT4_EA_INODE_FL) else 0):
             return
         size = inode_isize(sb, raw)
         if dtime and size == 0 and h is not None:
             size = h.slot.size
         self.push_event(EV_DELETED if dtime else EV_MODIFIED, ino, NONE, size, mode, dtime)
+
+    def keep_map(self, h, raw):
+        if not block_map_used(self.c.sb, raw):
+            return
+        if h.map is None:
+            h.map = len(self.maps)
+            self.maps.append(HistMap())
+        m = self.maps[h.map]
+        m.size = inode_isize(self.c.sb, raw)
+        m.tx = self.tx
+        m.iflags = le32(raw, 0x20)
+        m.iblock = bytes(raw[0x28:0x28 + 60])
+
+    def keep_other(self, e, d):
+        # With --extents-out, another logged block may be an extent or indirect block of a file deleted since.
+        # Kept only if it could pass map_node_ok() at some level.
+        if self.want_maps and could_be_tree_block(self.c.sb, d):
+            e.kind = LOG_OTHER
+            e.key = 0
+            self.other.append(e)
 
     def read_inode_block(self, e, d):
         sb = self.c.sb
@@ -2934,12 +3091,14 @@ class JScan(object):
         elif sb.has_csum:
             tail = b"\x00\x00\x00\x00\x0c\x00\x00\xde"
             if bytes(d[sb.block_size - 12:sb.block_size - 4]) != tail:
+                self.keep_other(e, d)
                 return
             e.kind = LOG_DIR_SEED
             e.key = self.unwind.unwind(le32(d, sb.block_size - 4), d, sb.block_size - 12)
         else:
             if (is_htree_node(d, sb.block_size) or is_htree_root(d, sb.block_size) or
                     not dir_chain_intact(d, sb.block_size)):
+                self.keep_other(e, d)
                 return
             dot = (le16(d, 4) == 12 and d[6] == 1 and d[8] == 0x2E and
                    d[18] == 2 and d[20] == 0x2E and d[21] == 0x2E)
@@ -2949,6 +3108,7 @@ class JScan(object):
             if dot:
                 e.flags |= 0x80
             if e.key < EXT4_ROOT_INO or e.key > sb.inodes_count:
+                self.keep_other(e, d)
                 return
         self.log.append(e)
 
@@ -2997,6 +3157,8 @@ class JScan(object):
             blk += used
         self.base = (self.newest - 0x7FFFFFFF) & 0xFFFFFFFF
         for e in self.log:
+            e.tx = (e.tx - self.base) & 0xFFFFFFFF
+        for e in self.other:
             e.tx = (e.tx - self.base) & 0xFFFFFFFF
 
     def compare_versions(self):
@@ -3125,6 +3287,176 @@ class JScan(object):
                     off = noff
             blk += 1
 
+    # Block maps of deleted files. Deleting a file zeroes the block addresses in its inode and in the tree blocks below
+    # it; the journal can still hold copies from before. Only copies logged no later than the inode copy are used. An
+    # extent block names its owner through its checksum, seeded by (inode, generation); an indirect block has none.
+    def add_map_row(self, hist, logical, phys, length, source, unwritten):
+        if logical > 0xFFFFFFFF:
+            return
+        last = self.rows[-1] if self.rows else None
+        if (last is not None and length > 0 and last.hist == hist and last.source == source and
+                last.unwritten == unwritten and last.len > 0 and last.logical + last.len == logical and
+                last.phys + last.len == phys and last.len <= 0xFFFFFFFF - length):
+            last.len += length
+            return
+        self.rows.append(MapRow(phys, hist, logical, length, source, unwritten))
+
+    def map_extent_node(self, nxt, hist, node, n, depth, source):
+        sb = self.c.sb
+        for i in xrange(n):
+            e = 12 + i * 12
+            if depth == 0:
+                length = le16(node, e + 4)
+                phys = (le16(node, e + 6) << 32) | le32(node, e + 8)
+                unwritten = 1 if length > 32768 else 0
+                if unwritten:
+                    length -= 32768
+                if length == 0 or phys == 0 or phys >= sb.blocks_count:
+                    continue
+                if length > sb.blocks_count - phys:
+                    length = sb.blocks_count - phys
+                self.add_map_row(hist, le32(node, e), phys, length, source, unwritten)
+            else:
+                child = (le16(node, e + 8) << 32) | le32(node, e + 4)
+                if child != 0 and child < sb.blocks_count:
+                    nxt.append(MapNode(child, hist, le32(node, e), depth - 1, False))
+
+    def map_pointers(self, nxt, hist, data, count, level, logical, source):
+        sb = self.c.sb
+        span = (sb.block_size // 4) ** level
+        for i in xrange(count):
+            ptr = le32(data, i * 4)
+            if ptr != 0 and ptr < sb.blocks_count and logical <= 0xFFFFFFFF:
+                if level == 0:
+                    self.add_map_row(hist, logical, ptr, 1, source, 0)
+                else:
+                    nxt.append(MapNode(ptr, hist, logical, level, True))
+            logical += span
+
+    def map_node_ok(self, m, d):
+        sb = self.c.sb
+        bs = sb.block_size
+        if m.indirect:
+            found = False
+            for i in xrange(bs // 4):
+                ptr = le32(d, i * 4)
+                if ptr >= sb.blocks_count:
+                    return False
+                found = found or ptr != 0
+            return found
+        n = le16(d, 2)
+        mx = le16(d, 4)
+        depth = le16(d, 6)
+        if le16(d, 0) != EXT4_EXT_MAGIC or depth != m.level or mx != (bs - 12) // 12 or n == 0 or n > mx:
+            return False
+        if sb.has_csum:
+            h = self.hist[m.hist]
+            at = 12 + mx * 12
+            if crc32c(inode_seed(sb.csum_seed, h.ino, h.slot.generation), d, at) != le32(d, at):
+                return False
+        for i in xrange(n):
+            e = 12 + i * 12
+            if depth > 0:
+                if le32(d, e + 4) | le16(d, e + 8):
+                    return True
+            elif (le32(d, e + 8) | le16(d, e + 6)) and le16(d, e + 4):
+                return True
+        return False
+
+    def other_block(self, e):
+        d = self.j.block(e.jb)
+        if d is None or not self.j.tag_csum_ok((e.tx + self.base) & 0xFFFFFFFF, e.csum, d):
+            return None
+        return self.j.unescape(d, e.flags)
+
+    def find_node_copies(self, cur):
+        # For each node, the newest valid copy logged no later than its file's inode copy, read in journal order
+        keys = [e.blk for e in self.other]
+        copies = []
+        for k, m in enumerate(cur):
+            limit = self.maps[self.hist[m.hist].map].tx
+            i = bisect.bisect_left(keys, m.blk)
+            while i < len(self.other) and self.other[i].blk == m.blk and self.other[i].tx <= limit:
+                copies.append((self.other[i].jb, k, i))
+                i += 1
+        copies.sort()
+        for _jb, k, i in copies:
+            if STOP:
+                break
+            m = cur[k]
+            e = self.other[i]
+            best = self.other[m.best] if m.best is not None else None
+            if best is not None and (best.tx > e.tx or (best.tx == e.tx and best.jb > e.jb)):
+                continue
+            d = self.other_block(e)
+            if d is not None and self.map_node_ok(m, d):
+                m.best = i
+
+    def read_disk_nodes(self, cur, nxt, disk):
+        # Extent blocks with no copy in the journal, read where they were: a freed tree block is not written again
+        # (fs/ext4/extents.c: ext4_ext_rm_idx, EXT4_FREE_BLOCKS_FORGET), and its checksum still names the file.
+        disk.sort(key=lambda k: (cur[k].blk, k))
+        jobs = []
+        for i, k in enumerate(disk):
+            jobs_add(jobs, cur[k].blk, 1, i, 1, self.c.run_blks)
+        bs = self.c.sb.block_size
+
+        def fn(c, j, data, ok):
+            for b in xrange(j.cnt):
+                m = cur[disk[j.a + b]]
+                d = data[b * bs:(b + 1) * bs]
+                if ok[b] and self.map_node_ok(m, d):
+                    self.map_extent_node(nxt, m.hist, d, le16(d, 2), m.level, SRC_EXTENT_BLOCK_DISK)
+                else:
+                    self.add_map_row(m.hist, m.logical, m.blk, 0, SRC_UNRESOLVED, 0)
+            return True
+        sweep_blocks(self.c, jobs, fn)
+
+    def resolve_maps(self):
+        sb = self.c.sb
+        cur = []
+        for i, h in enumerate(self.hist):
+            if h.map is None:
+                continue
+            m = self.maps[h.map]
+            if m.iflags & EXT4_EXTENTS_FL:
+                self.map_extent_node(cur, i, m.iblock, le16(m.iblock, 2), le16(m.iblock, 6), SRC_INODE)
+            else:
+                per = sb.block_size // 4
+                self.map_pointers(cur, i, m.iblock, 12, 0, 0, SRC_INODE)
+                self.map_pointers(cur, i, m.iblock[48:], 1, 1, 12, SRC_INODE)
+                self.map_pointers(cur, i, m.iblock[52:], 1, 2, 12 + per, SRC_INODE)
+                self.map_pointers(cur, i, m.iblock[56:], 1, 3, 12 + per + per * per, SRC_INODE)
+        if cur:
+            self.other.sort(key=lambda e: (e.blk, e.tx, e.jb))
+        rnd = 0
+        while rnd < 6 and cur and not STOP:
+            self.find_node_copies(cur)
+            order = sorted(((self.other[m.best].jb if m.best is not None else 0xFFFFFFFF, k)
+                            for k, m in enumerate(cur)))
+            nxt = []
+            disk = []
+            for _jb, k in order:
+                if STOP:
+                    break
+                m = cur[k]
+                d = self.other_block(self.other[m.best]) if m.best is not None else None
+                if d is None and sb.has_csum and not m.indirect:
+                    disk.append(k)   # look on the disk, below
+                elif d is None:
+                    self.add_map_row(m.hist, m.logical, m.blk, 0, SRC_UNRESOLVED, 0)
+                elif m.indirect:
+                    self.map_pointers(nxt, m.hist, d, sb.block_size // 4, m.level - 1, m.logical, SRC_INDIRECT_BLOCK)
+                else:
+                    self.map_extent_node(nxt, m.hist, d, le16(d, 2), m.level,
+                                         SRC_EXTENT_BLOCK if sb.has_csum else SRC_EXTENT_BLOCK_NOCSUM)
+            if disk and not STOP:
+                self.read_disk_nodes(cur, nxt, disk)
+            cur = nxt
+            rnd += 1
+        for m in cur:
+            self.add_map_row(m.hist, m.logical, m.blk, 0, SRC_UNRESOLVED, 0)
+
     def name_of_inode(self, ino, tx):
         keys, vals = self.names_by_ino
         who = self.occupant(ino, tx)
@@ -3211,6 +3543,11 @@ class JScan(object):
         if self.j.end < self.j.len:
             dbg_log("JBD2", "scanning fast-commit region: blocks [%d..%d)" % (self.j.end, self.j.len))
             self.read_fast_commits()
+        self.log = []
+        if self.want_maps and self.maps:
+            self.resolve_maps()
+            dbg_log("JBD2", "block maps: files=%d other_blocks=%d rows=%d" % (len(self.maps), len(self.other), len(self.rows)))
+        self.other = []
         self.names_by_ino = self._time_index([(((n.child & 0xFFFFFFFF) << 32) | (n.first_tx & 0xFFFFFFFF), i)
                                               for i, n in enumerate(self.names)])
         self.hist_by_ino = self._time_index([(((h.ino & 0xFFFFFFFF) << 32) | (h.first_tx & 0xFFFFFFFF), i)
@@ -3284,8 +3621,10 @@ class Options(object):
         self.fmt = FMT_TSV
         self.catalog_writer = None
         self.events_writer = None
+        self.extents_writer = None
         self.catalog_header = False
         self.events_header = False
+        self.extents_header = False
         self.legacy = False
 
 
@@ -3537,6 +3876,175 @@ def write_events(x):
         x.event_rows += 1
 
 
+def bitmap_count_job(bc):
+    def fn(c, j, data, ok):
+        sb = c.sb
+        bs = sb.block_size
+        ratio = 1 << sb.cluster_bits
+        for b in xrange(j.cnt):
+            g = j.a + b
+            bmp = data[b * bs:(b + 1) * bs]
+            for q in bc.get(g, ()):
+                _g, first, last, r = q
+                if r.in_use < 0:
+                    continue
+                if not ok[b]:
+                    r.in_use = -1
+                    continue
+                gfirst = group_first_block(sb, g)
+                lo = r.phys
+                hi = r.phys + r.len
+                for k in xrange(first, last + 1):
+                    if not bitmap_bit(bmp, k):
+                        continue
+                    cs = gfirst + (k << sb.cluster_bits)
+                    ce = cs + ratio
+                    r.in_use += min(ce, hi) - max(cs, lo)
+        return True
+    return fn
+
+
+def count_blocks_in_use(c, rows):
+    # How many blocks of each run the block bitmaps now give to something else
+    sb = c.sb
+    bits = min(sb.blocks_per_group >> sb.cluster_bits, sb.block_size * 8)
+    if bits == 0:
+        return
+    queries = []
+    for idx, r in enumerate(rows):
+        if r.source == SRC_UNRESOLVED or r.len == 0:
+            continue
+        r.in_use = 0
+        first = r.phys - sb.first_data_block
+        last = first + r.len - 1
+        for g in xrange(first // sb.blocks_per_group, last // sb.blocks_per_group + 1):
+            if g >= sb.num_groups:
+                r.in_use = -1
+                break
+            d = c.gd[g]
+            if d.flags & EXT4_BG_BLOCK_UNINIT:
+                continue
+            if d.block_bitmap == 0 or d.block_bitmap >= sb.blocks_count:
+                r.in_use = -1
+                break
+            base = g * sb.blocks_per_group
+            st = first - base if first > base else 0
+            en = last - base if last - base < sb.blocks_per_group else sb.blocks_per_group - 1
+            qe = en >> sb.cluster_bits
+            queries.append((g, idx, st >> sb.cluster_bits, qe if qe < bits else bits - 1, r))
+    queries.sort(key=lambda q: (q[0], q[1]))
+    by_group = {}
+    jobs = []
+    for g, _idx, first, last, r in queries:
+        if g not in by_group:
+            by_group[g] = []
+            jobs_add(jobs, c.gd[g].block_bitmap, 1, g, 1, c.run_blks)
+        by_group[g].append((g, first, last, r))
+    sweep_blocks(c, jobs, bitmap_count_job(by_group))
+
+
+def write_extents(x):
+    c = x.c
+    w = c.opts.extents_writer
+    if w is None or not x.rows:
+        return
+    rows = list(x.rows)
+    rows.sort(key=lambda r: (x.hist[r.hist].ino, x.hist[r.hist].first_tx, r.logical, r.source, r.phys, r.len))
+    merged = []
+    for r in rows:
+        last = merged[-1] if merged else None
+        if (last is not None and last.hist == r.hist and last.source == r.source and last.unwritten == r.unwritten and
+                last.len > 0 and r.len > 0 and last.logical + last.len == r.logical and
+                last.phys + last.len == r.phys and last.len <= 0xFFFFFFFF - r.len):
+            last.len += r.len
+            continue
+        merged.append(MapRow(r.phys, r.hist, r.logical, r.len, r.source, r.unwritten))
+    count_blocks_in_use(c, merged)
+    hist = None
+    skip = False
+    status = b""
+    name = None
+    for r in merged:
+        if STOP or w.err:
+            break
+        if r.hist != hist:
+            hist = r.hist
+            h = x.hist[hist]
+            m = x.maps[h.map]
+            now = c.itab.get(h.ino)
+            used = allocated_now(c, h.ino, now)
+            skip = False
+            if used:   # the same file, not deleted after all?
+                if now is not None:
+                    skip = now.generation == h.slot.generation
+                else:
+                    raw = read_raw_inode(c, h.ino)
+                    skip = raw is not None and le32(raw, 0x64) == h.slot.generation
+            status = b"INODE_REUSED" if used else b"DELETED"
+            t = x.tx_time(m.tx)
+            jn = x.name_of_inode(h.ino, m.tx)
+            name = None
+            if jn != NONE:
+                build_history_path(x, x.names[jn].dir)
+                name = x.names[jn].name[:x.names[jn].len]
+            if not skip:
+                c.map_files += 1
+        if skip:
+            continue
+        row = bytearray(c.smnt)
+        row.extend(b"\t%d\t%d\t" % (h.ino, h.slot.generation))
+        row.extend(status)
+        row.extend(b"\t%d\t" % ((m.tx + x.base) & 0xFFFFFFFF))
+        row.extend(put_time(t[0], t[1]).encode("ascii"))
+        row.extend(b"\t%d\t%d\t%d\t%d\t%d\t" % (m.size, r.logical, r.phys, r.len, r.unwritten))
+        row.extend(MAP_SOURCES[r.source])
+        row.extend(b"\t-\t" if r.in_use < 0 else b"\t%d\t" % r.in_use)
+        if name is not None:
+            row.extend(c.sdir)
+            if row[-1] != 0x2F:
+                row.append(0x2F)
+            row.extend(sanitize(name, False))
+        else:
+            row.extend(b"<inode_%d>" % h.ino)
+        row.extend(b"\n")
+        w.write(bytes(row))
+        c.map_rows += 1
+        if r.source == SRC_UNRESOLVED:
+            c.map_unresolved += 1
+
+
+def check_reserved_inodes(c):
+    # Reserved inodes (below s_first_ino) that hold data. The root, the journal, the quota files, the orphan file and,
+    # with resize_inode, inode 7 have a use; inode 1 lists bad blocks; the others stay empty.
+    sb = c.sb
+    last = min(sb.first_ino, 256)
+    skip = set([EXT4_ROOT_INO, sb.journal_inum, sb.orphan_file_inum] + list(sb.quota_inum))
+    if sb.compat & EXT4_COMPAT_RESIZE_INODE:
+        skip.add(7)
+    ino = 1
+    while ino < last and ino <= sb.inodes_count and not STOP:
+        if ino not in skip:
+            raw = read_raw_inode(c, ino)
+            if raw is not None and (inode_blocks(sb, raw) != 0 or inode_isize(sb, raw) != 0):
+                c.reserved_data.append(ino)
+        ino += 1
+
+
+def emit_reserved(c):
+    path_join(c, [], "$ReservedInodes")
+    for ino in c.reserved_data:
+        w = c.opts.catalog_writer
+        if STOP or w is None or w.err:
+            break
+        raw = read_raw_inode(c, ino)
+        if raw is None:
+            continue
+        slot = InodeSlot()
+        decode_inode(c.sb, raw, bitmap_alloc(c, ino), slot, True)
+        name = b"Inode-%d" % ino
+        emit_row(c, b"RESERVED_INODE_DATA", b" (reserved)", ino, slot, name, len(name), None)
+
+
 def emit_journal_names(x):
     c = x.c
     last_dir = NONE
@@ -3655,6 +4163,17 @@ def _print_result(c, rc, journal_events, timing, rows):
             float(c.mem_peak) / MIB, float(c.mem_limit) / MIB,
             " [BUDGET_CAPPED]" if c.mem_exceeded else "", timing)
         err_write(msg.encode("utf-8"))
+        h = sb.history
+        err_write(b"  History: created %s, last mounted %s on '%s', last written %s, %d mounts, %.1f GiB written, %d errors\n" %
+                  (format_date(h.mkfs_time), format_date(h.mount_time), ascii_escape(h.last_mounted),
+                   format_date(h.write_time), h.mount_count, h.kbytes_written / (1024.0 * 1024.0), h.error_count))
+        if c.opts.extents_writer is not None and c.jscan is not None:
+            err_write(b"  [MAPS] %d deleted files with a block map: %d runs, %d tree blocks not found in the journal\n" %
+                      (c.map_files, c.map_rows - c.map_unresolved, c.map_unresolved))
+    if c.reserved_data:
+        err_write(b"  [WARN] %d reserved inode(s) hold data, listed as RESERVED_INODE_DATA under $ReservedInodes (inode %d%s). "
+                  b"Inode 1 lists bad blocks; the others should be empty\n" %
+                  (len(c.reserved_data), c.reserved_data[0], b", ..." if len(c.reserved_data) > 1 else b""))
     if rc == WEAVILE_EXIT_MEM:
         err_write(b"  [WARN] The memory cap was reached: this listing is INCOMPLETE. Raise --max-mem-mb.\n")
     if rc == WEAVILE_EXIT_PARTIAL:
@@ -3677,13 +4196,60 @@ def _print_result(c, rc, journal_events, timing, rows):
         "unsettled_dirs": c.unsettled,
         "alloc_mismatch": c.alloc_mismatch,
         "memory_capped": bool(c.mem_exceeded),
+        "reserved_data": len(c.reserved_data),
+        "block_map_files": c.map_files,
+        "block_map_unresolved": c.map_unresolved,
     }
+    if sb is not None:
+        h = sb.history
+        u = bytearray(h.uuid)
+        fs = {
+            "uuid": "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x" % tuple(u),
+            "label": h.label.decode("latin-1"),
+            "created": h.mkfs_time,
+            "last_mount": h.mount_time,
+            "last_write": h.write_time,
+            "last_check": h.check_time,
+            "mount_count": h.mount_count,
+            "last_mounted_on": h.last_mounted.decode("latin-1"),
+            "kbytes_written": h.kbytes_written,
+            "cleanly_unmounted": bool(h.state & 1),
+            "errors_detected": bool(h.state & 2),
+            "error_count": h.error_count,
+        }
+        if h.first_error_time:
+            fs["first_error"] = {"time": h.first_error_time, "inode": h.first_error_ino, "block": h.first_error_block,
+                                 "function": h.first_error_func.decode("latin-1"), "line": h.first_error_line}
+        if h.last_error_time:
+            fs["last_error"] = {"time": h.last_error_time, "inode": h.last_error_ino, "block": h.last_error_block,
+                                "function": h.last_error_func.decode("latin-1"), "line": h.last_error_line}
+        res["filesystem"] = fs
     line = json.dumps(res, separators=(",", ":"), ensure_ascii=True)
     if PY2 and isinstance(line, unicode):  # noqa
         line = line.encode("utf-8")
     elif not PY2 and isinstance(line, str):
         line = line.encode("utf-8")
     err_write(b"WEAVILE_RESULT " + line + b"\n")
+
+
+def ascii_escape(raw):
+    # Raw bytes from the disk: printable ASCII only on stderr
+    out = bytearray()
+    for ch in bytearray(raw):
+        if 0x20 <= ch < 0x7F and ch != 0x5C:
+            out.append(ch)
+        else:
+            out.extend(b"\\x%02x" % ch)
+    return bytes(out)
+
+
+def format_date(t):
+    if t == 0:
+        return b"never"
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)).encode("ascii")
+    except (ValueError, OverflowError, OSError):
+        return b"never"
 
 
 def scan_target(c, dev, mnt, live, want_dev, opts):
@@ -3727,6 +4293,8 @@ def scan_target(c, dev, mnt, live, want_dev, opts):
     c.mem_peak = 0
     c.mem_limit = opts.mem_limit
     c.mem_exceeded = False
+    c.map_files = c.map_rows = c.map_unresolved = 0
+    c.reserved_data = []
     c.start_wall = now_sec()
     c.list_end = (int(c.start_wall), 0)
     t_start = now_sec()
@@ -3844,6 +4412,7 @@ def scan_target(c, dev, mnt, live, want_dev, opts):
                 ("forensic" if opts.forensic else "active-only", "true" if opts.full_tables else "false"))
         load_bitmaps(c)
         scan_inode_tables(c)
+        check_reserved_inodes(c)
         t_p1 = now_sec()
         dbg_log("PASS1", "done in %.4fs: active=%d deleted=%d dirs=%d dir_jobs=%d" %
                 (t_p1 - t_p0, c.active, c.deleted, c.dirs, len(c.dir_jobs)))
@@ -3877,12 +4446,16 @@ def scan_target(c, dev, mnt, live, want_dev, opts):
                 dbg_log("JBD2", "starting journal analysis (emit_events=%s)" %
                         ("true" if opts.events_writer else "false"))
                 x = JScan(c, j, bool(opts.events_writer))
+                x.want_maps = opts.extents_writer is not None
                 if not x.run():
                     c.journal_incomplete = True
                 c.escape_pipe = False
                 if not STOP and opts.events_writer is not None:
                     write_events(x)
                     dbg_log("JBD2", "wrote %d chronological journal event rows" % x.event_rows)
+                if not STOP and opts.extents_writer is not None:
+                    write_extents(x)
+                    dbg_log("JBD2", "wrote %d block map rows for %d deleted files" % (c.map_rows, c.map_files))
                 c.escape_pipe = (opts.fmt == FMT_BODYFILE)
                 c.jscan = x
         if j is not None and j.damaged:
@@ -3899,6 +4472,7 @@ def scan_target(c, dev, mnt, live, want_dev, opts):
             if c.jscan is not None and c.jscan.names:
                 emit_journal_names(c.jscan)
             emit_orphans(c)
+            emit_reserved(c)
             opts.catalog_writer.flush()
             dbg_log("PASS3", "catalog flushed: emitted=%d journal_names=%d orphans=%d" %
                     (opts.catalog_writer.rows - rows_before, c.journal_names, c.orphans))
@@ -3912,7 +4486,7 @@ def scan_target(c, dev, mnt, live, want_dev, opts):
             rc = WEAVILE_EXIT_PARTIAL
         else:
             rc = WEAVILE_EXIT_OK
-        if (opts.catalog_writer is not None and opts.catalog_writer.err) or (opts.events_writer is not None and opts.events_writer.err):
+        if any(w is not None and w.err for w in (opts.catalog_writer, opts.events_writer, opts.extents_writer)):
             rc = WEAVILE_EXIT_ERR
         timing = ("total=%.4fs (syncfs=%.4fs, p0=%.4fs, p1=%.4fs, p2=%.4fs, live=%.4fs, jbd2=%.4fs, out=%.4fs)" %
                   (now_sec() - t_start, t_sync, t_p0 - t_start - t_sync, t_p1 - t_p0, t_p2 - t_p1,
@@ -3941,6 +4515,7 @@ def _finish_scan(c, rc, journal_events, timing, rows_before, t_start, t_sync, t_
             "torn_dir_blocks": st.torn_blocks, "bad_dir_trees": st.bad_nodes,
             "lost_groups": c.lost_groups, "unattributed_journal_blocks": c.unattributed_blocks,
             "unsettled_dirs": c.unsettled, "alloc_mismatch": c.alloc_mismatch, "memory_capped": bool(c.mem_exceeded),
+            "reserved_data": 0, "block_map_files": 0, "block_map_unresolved": 0,
         }
         line = json.dumps(res, separators=(",", ":"), ensure_ascii=True)
         if PY2 and isinstance(line, unicode):  # noqa
@@ -4114,6 +4689,11 @@ def write_headers(opts):
         opts.events_writer.write(
             b"mount\ttx_seq\tcommit_ts\tevent\tinode\tmode\tsize\tdtime\tpath\n")
         opts.events_header = True
+    if not opts.extents_header and opts.extents_writer is not None:
+        opts.extents_writer.write(
+            b"mount\tinode\tgeneration\tstatus\ttx_seq\tcommit_ts\tsize\tlogical_block\tphysical_block\tblocks\tunwritten"
+            b"\tsource\tblocks_in_use\tpath\n")
+        opts.extents_header = True
 
 
 # ---------------------------------------------------------------- CLI
@@ -4142,6 +4722,7 @@ def usage(prog):
         "  --format tsv|bodyfile|none         Catalog output format (default: tsv)\n"
         "  -o <file|->                        Catalog output file or '-' for stdout (default: stdout)\n"
         "  --events-out <file>                Write the chronological JBD2 journal event log to a file\n"
+        "  --extents-out <file>               Write where deleted files' data was, from the journal (block maps)\n"
         "  --debug                            Print live step-by-step triage progress to stderr\n\n"
         "Exit codes: 0 complete, 1 error, 2 memory cap reached, 3 access denied, 4 interrupted, 5 incomplete (unreadable metadata)\n"
     ) % (prog, prog, prog, prog)
@@ -4322,6 +4903,7 @@ def main(argv=None):
     dev_path = None
     positional = None
     events_path = None
+    extents_path = None
     out_path = b"-"
     mem_mb = 0
     be_nice = True
@@ -4331,7 +4913,7 @@ def main(argv=None):
     # First determine if this is C-style or legacy CLI
     raw_args = [fsbytes(a) for a in argv[1:]]
     for a in raw_args:
-        if a in (b"--device", b"--mount", b"--all", b"--format", b"--events-out",
+        if a in (b"--device", b"--mount", b"--all", b"--format", b"--events-out", b"--extents-out",
                  b"--no-jbd2", b"--full-tables", b"--xattrs", b"--sync", b"--no-sync", b"--debug"):
             legacy = False
             break
@@ -4363,6 +4945,12 @@ def main(argv=None):
                 usage(prog)
                 return WEAVILE_EXIT_ERR
             events_path = arg
+            i += 1
+        elif a == b"--extents-out":
+            if arg is None:
+                usage(prog)
+                return WEAVILE_EXIT_ERR
+            extents_path = arg
             i += 1
         elif a == b"--max-mem-mb":
             if arg is None:
@@ -4480,8 +5068,12 @@ def main(argv=None):
     if not opts.forensic and events_path is not None:
         err_write(b"[ERR] --events-out needs the journal, which --active-only skips\n")
         return WEAVILE_EXIT_ERR
-    if opts.fmt != FMT_NONE and events_path is not None and out_path == b"-" and events_path == b"-":
-        err_write(b"[ERR] Cannot write both catalog output (-o -) and --events-out - to stdout\n")
+    if extents_path is not None and (not opts.forensic or not opts.do_jbd2):
+        err_write(b"[ERR] --extents-out needs the journal, which --active-only and --no-jbd2 skip\n")
+        return WEAVILE_EXIT_ERR
+    to_stdout = ((opts.fmt != FMT_NONE and out_path == b"-") + (events_path == b"-") + (extents_path == b"-"))
+    if to_stdout > 1:
+        err_write(b"[ERR] Cannot write more than one of the catalog (-o), --events-out and --extents-out to stdout\n")
         return WEAVILE_EXIT_ERR
     opts.sync_timeout = sync_timeout
     opts.mem_limit = detect_mem_limit(mem_mb)
@@ -4504,6 +5096,14 @@ def main(argv=None):
                 opts.catalog_writer.close()
             return WEAVILE_EXIT_ERR
         opts.events_writer = w
+    if extents_path is not None:
+        w = safe_open_output(extents_path)
+        if w is None:
+            for o in (opts.catalog_writer, opts.events_writer):
+                if o is not None:
+                    o.close()
+            return WEAVILE_EXIT_ERR
+        opts.extents_writer = w
     write_headers(opts)
     rc = WEAVILE_EXIT_OK
     mounts = discover_mounts()
@@ -4567,6 +5167,8 @@ def main(argv=None):
         ok = opts.catalog_writer.close() and ok
     if opts.events_writer is not None:
         ok = opts.events_writer.close() and ok
+    if opts.extents_writer is not None:
+        ok = opts.extents_writer.close() and ok
     return rc if ok else WEAVILE_EXIT_ERR
 
 

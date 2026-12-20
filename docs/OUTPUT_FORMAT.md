@@ -1,6 +1,6 @@
 # Output Format
 
-Weavile writes up to three things: the **catalog** (`-o`, one row per name, TSV or Sleuth Kit bodyfile), the **journal events** (`--events-out`, one row per change the JBD2 journal still holds), and, for every target, a summary and one `WEAVILE_RESULT {json}` line on `stderr`. The Python port writes the same bytes.
+Weavile writes up to four things: the **catalog** (`-o`, one row per name, TSV or Sleuth Kit bodyfile), the **journal events** (`--events-out`, one row per change the JBD2 journal still holds), the **block maps of deleted files** (`--extents-out`, where their data was), and, for every target, a summary and one `WEAVILE_RESULT {json}` line on `stderr`. The Python port writes the same bytes.
 
 ## Catalog (TSV)
 
@@ -44,6 +44,7 @@ Columns 3 to 14 and 17 to 19 describe the inode **at the time it had this name**
 | `ORPHAN_ACTIVE` | An inode in use that no name points to, listed as `$OrphanFiles/OrphanFile-<ino>` |
 | `ORPHAN_DELETED` | A deleted inode that no name points to (forensic mode only) |
 | `CREATED_DURING_SCAN` | Live scans: an inode allocated after the directories were read |
+| `RESERVED_INODE_DATA` | A reserved inode (below `s_first_ino`, normally 11) that holds data while it should be empty, listed as `$ReservedInodes/Inode-<ino>`. The root, journal, quota, orphan-file and resize (7) inodes have a use and are not listed. Inode 1 holds the bad-block list, which `mke2fs -l` or `e2fsck -l` can fill legitimately; any other reserved inode with data is a place to hide it from every tool that lists files by name. Counted in `reserved_data` and reported with a warning |
 
 `--active-only` writes only names from directory blocks and orphans in use; it does not carve slack or read the journal.
 
@@ -96,12 +97,41 @@ Names, paths and link targets are raw bytes. Bytes below `0x20`, `0x7F` and `\` 
 
 `commit_ts` is when the transaction reached the journal, not when the change was made: the kernel commits every 5 seconds by default, and up to `commit=N` seconds with that mount option (600 on some database and cloud hosts). The journal is a ring buffer, so how far back it reaches depends on its size and the write rate.
 
+## Block maps of deleted files
+
+Deleting a file zeroes the block addresses in its inode, and in the extent or indirect blocks below it. The journal can still hold copies of both from before the deletion. `--extents-out` rebuilds each deleted file's block map from them and writes one row per run of blocks, which is what is needed to read the data back (`dd`, `icat` on a copy of the inode, or any carving tool given the offsets). It needs the journal, so it cannot be combined with `--active-only` or `--no-jbd2`.
+
+| Column | Contents |
+|--------|----------|
+| `mount` | Mount point |
+| `inode`, `generation` | The deleted file. An inode number is reused by later files; the generation tells them apart |
+| `status` | `DELETED` (the inode is free now) or `INODE_REUSED` (another file holds the inode number now) |
+| `tx_seq`, `commit_ts` | The transaction of the copy of the inode used, the last one that still mapped the data |
+| `size` | The file's size in that copy |
+| `logical_block` | Position in the file, in filesystem blocks |
+| `physical_block`, `blocks` | Where the run is on the device, and its length in filesystem blocks |
+| `unwritten` | `1` for an extent allocated but never written (`fallocate`): it reads as zeros |
+| `source` | Where the run comes from, below |
+| `blocks_in_use` | How many of these blocks the block bitmaps now give to something else (`-` when unknown). Non-zero means part of the data is overwritten. Zero does not prove the data is intact: a block may have been used and freed again since |
+| `path` | The file's last path the journal knows, escaped, or `<inode_N>` |
+
+| Source | Meaning |
+|--------|---------|
+| `inode` | From the inode's own copy: the first 4 extents, or the first 12 blocks of an ext2/ext3 file |
+| `extent_block` | From a journaled extent tree block whose checksum names the file (inode and generation), so it cannot belong to another file. Only copies logged no later than the inode's copy are used |
+| `extent_block_nocsum` | Without `metadata_csum`: a journaled extent block taken on its block number and structure alone |
+| `indirect_block` | From a journaled ext2/ext3 indirect block, taken on its block number (indirect blocks have no checksum) |
+| `extent_block_disk` | From the extent block on the device itself. A freed extent tree block is not written again (`EXT4_FREE_BLOCKS_FORGET`), so until it is reused it still holds the file's extents; it is used only when its checksum names the file. Indirect blocks are zeroed when freed, and without checksums nothing says whose block it is, so neither is read from the device |
+| `unresolved` | A tree block that no copy could supply: `physical_block` is that tree block, `blocks` is `0`, and the part of the file it mapped is missing |
+
+Rows are ordered by inode, file and position. Runs that continue each other are merged. Files whose inode is in use by the same file (not deleted after all) are not listed. How long the copies last depends on the journal's size and the write rate: with a 16 MiB journal, a few hundred later transactions are enough to push them out; `mke2fs` gives filesystems of 16 GiB and more a journal of 128 MiB to 1 GiB, which holds proportionally more.
+
 ## Summary and `WEAVILE_RESULT`
 
 Each target ends with a short human summary and one machine-readable line on `stderr`:
 
 ```text
-WEAVILE_RESULT {"mount":"/","device":"/dev/sda1","exit":0,"complete":true,"live":true,"journal":"live","replayed_tx":0,"rows":279114,"journal_events":6211,"unreadable_blocks":0,"torn_dir_blocks":0,"bad_dir_trees":0,"lost_groups":0,"unattributed_journal_blocks":0,"unsettled_dirs":0,"alloc_mismatch":0,"memory_capped":false}
+WEAVILE_RESULT {"mount":"/","device":"/dev/sda1","exit":0,"complete":true,"live":true,"journal":"live","replayed_tx":0,"rows":279114,"journal_events":6211,"unreadable_blocks":0,"torn_dir_blocks":0,"bad_dir_trees":0,"lost_groups":0,"unattributed_journal_blocks":0,"unsettled_dirs":0,"alloc_mismatch":0,"memory_capped":false,"reserved_data":0,"block_map_files":0,"block_map_unresolved":0,"filesystem":{"uuid":"0f2c5e4a-7d0b-4f43-9a51-2a8b9d6c1e77","label":"","created":1704164645,"last_mount":1765432100,"last_write":1765432100,"last_check":1704164645,"mount_count":37,"last_mounted_on":"/","kbytes_written":918273645,"cleanly_unmounted":false,"errors_detected":false,"error_count":0}}
 ```
 
 | Field | Meaning |
@@ -117,6 +147,11 @@ WEAVILE_RESULT {"mount":"/","device":"/dev/sda1","exit":0,"complete":true,"live"
 | `unsettled_dirs` | Live scans: directories still changing after the last re-check |
 | `alloc_mismatch` | Rows with `ACTIVE_ALLOC_MISMATCH` |
 | `memory_capped` | The RAM cap was reached |
+| `reserved_data` | Rows with `RESERVED_INODE_DATA` |
+| `block_map_files`, `block_map_unresolved` | With `--extents-out`: deleted files with a block map, and tree blocks no copy could supply |
+| `filesystem` | The superblock's record of the filesystem's life, below. Absent when the superblock could not be read |
+
+`filesystem` holds `uuid`, `label`, `created` (mkfs), `last_mount`, `last_write`, `last_check` (`e2fsck`), all in Unix seconds (`0` = never); `mount_count` since the last check; `last_mounted_on`, the directory it was last mounted on, which tells where an image or a moved disk came from; `kbytes_written` over the filesystem's life; `cleanly_unmounted` and `errors_detected` (the state flags); and `error_count`. When the kernel has recorded errors, `first_error` and `last_error` give their `time`, `inode`, `block`, kernel `function` and source `line`: a filesystem that reported an error in `ext4_lookup` on a given inode last week is a lead. Labels and paths are raw bytes from the disk; in the JSON every byte from `0x80` up is written as `\u00XX`, so `label.encode("latin-1")` gives them back. The human summary has the same as a `History:` line.
 
 ## Exit codes
 
