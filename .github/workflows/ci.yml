@@ -1,0 +1,80 @@
+name: Weavile CI & Reliability Matrix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 3 * * 1'  # Weekly full kernel + distro matrix
+  workflow_dispatch:
+
+jobs:
+  build-and-pr-tests:
+    name: Build (-Werror) + Fast, Host-Safety & ASan/UBSan Fuzz
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc musl-tools e2fsprogs sleuthkit python3-pytest
+      - name: Build static musl + ASan/UBSan + glibc binaries (-Wall -Wextra -Werror)
+        run: make build
+      - name: Run Fast, Host-Safety (16 TiB OOM + Stress), and 150-Case Fuzz Suite
+        run: sudo make test-pr
+      - name: Upload JUnit XML Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-pr-report
+          path: out/junit-pr.xml
+
+  fuzz:
+    name: Coverage-Guided Fuzzing (libFuzzer + ASan/UBSan, 2 minutes)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang and e2fsprogs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang e2fsprogs
+      - name: Build the harness and its seed corpus, then fuzz
+        run: make fuzz FUZZ_SECONDS=120
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: |
+            out/crash-*
+            out/leak-*
+            out/timeout-*
+            out/oom-*
+
+  kernel-matrix:
+    name: Real Multi-Kernel QEMU Matrix (3.10 -> 6.12)
+    needs: build-and-pr-tests
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU, busybox-static, musl-tools, pytest
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools qemu-system-x86 busybox-static e2fsprogs zstd cpio python3-pytest
+      - name: Run 9-Kernel QEMU Live Verification Matrix (+ lockdown cloud kernel)
+        run: sudo make test-kernels
+
+  distro-matrix:
+    name: 17-Distribution Userland Matrix (+ Python port on each image's interpreter)
+    needs: build-and-pr-tests
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl-tools, busybox-static, pytest
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools busybox-static e2fsprogs python3-pytest
+      - name: Run 17-Distribution Container Matrix
+        run: sudo make test-distros

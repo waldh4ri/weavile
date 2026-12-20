@@ -1,0 +1,33 @@
+# Build artifacts
+out/
+build/
+*.o
+*.a
+*.so
+weavile
+weavile-*
+
+# Python / pytest
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Forensic images, outputs, and temp artifacts
+*.img
+*.raw
+*.qcow2
+*.qcow2.gz
+*.tsv
+*.tsv.gz
+*.tsv.zst
+*.body
+*.log
+*_results.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
