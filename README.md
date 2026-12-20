@@ -76,6 +76,14 @@ Weavile takes its plan from `e2fsck`. Like e2fsck's passes 1 and 2, it reads eve
 
 **Live filesystems.** The kernel writes journal blocks with requests that bypass the block device's page cache, so a buffered read of a live journal can return stale, zeroed pages; Weavile reads the journal with `O_DIRECT`. Directories that change during the scan are re-read, and so are inodes allocated meanwhile. A device mounted elsewhere (read-only, in another mount namespace, behind a loop or device-mapper device) is detected through sysfs and an exclusive open, then read as live and its journal is not replayed.
 
+## Demo
+
+Live triage of a compromised production host over SSH: 18.5 TiB of disks and 2.8 million files across ext2, ext3, ext4, LVM and an xfs volume. The binary is copied to `/dev/shm`, `weavile --all -o -` streams every path of every ext filesystem back through `zstd`, and the catalog shows what the attacker removed: a payload deleted while still running, wiped logs and shell history, a renamed SSH key.
+
+![Weavile, live over SSH](docs/demos/05-live-ssh.gif)
+
+More recordings, against `find`, `fls` and `dissect.extfs`, and how they were measured: [docs/demos](docs/demos/README.md).
+
 ## Performance
 
 | Scenario | Tool | Time | Reads | Notes |
