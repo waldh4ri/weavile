@@ -59,6 +59,7 @@
 
 /* s_feature_compat */
 #define EXT4_COMPAT_HAS_JOURNAL        0x0004U
+#define EXT4_COMPAT_RESIZE_INODE       0x0010U
 #define EXT4_COMPAT_SPARSE_SUPER2      0x0200U
 #define EXT4_COMPAT_FAST_COMMIT        0x0400U
 #define EXT4_COMPAT_ORPHAN_FILE        0x1000U
@@ -91,6 +92,7 @@
 #define EXT4_RO_COMPAT_HUGE_FILE       0x0008U
 #define EXT4_RO_COMPAT_GDT_CSUM        0x0010U
 #define EXT4_RO_COMPAT_QUOTA           0x0100U
+#define EXT4_RO_COMPAT_BIGALLOC        0x0200U
 #define EXT4_RO_COMPAT_METADATA_CSUM   0x0400U
 #define EXT4_RO_COMPAT_PROJECT         0x2000U
 
@@ -158,6 +160,7 @@
 #define MAX_THREADS                    16
 #define MAX_RUN_BYTES                  (4U * 1024U * 1024U)   /* largest single read */
 #define COALESCE_GAP_BYTES             (64U * 1024U)          /* read through gaps up to this size */
+#define MAP_KEEP_BYTES                 (64U * 1024U * 1024U)  /* --extents-out: tree blocks kept between two passes */
 #define SWEEP_DEPTH                    64U                    /* read runs kept in flight by read-ahead */
 #define DEFERRED_EVICT_BYTES           (256ULL * MIB)         /* inode tables kept cached for the live re-check */
 #define MAX_PATH_DEPTH                 4096U
@@ -178,6 +181,7 @@ static inline uint32_t rd_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 static inline uint64_t rd_be64(const uint8_t *p) { return ((uint64_t)rd_be32(p) << 32) | rd_be32(p + 4); }
+static inline uint64_t rd_le64(const uint8_t *p) { return rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32); }
 static inline void wr_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
@@ -975,25 +979,36 @@ typedef struct {
     int        threads;
     uint64_t   max_bytes_per_sec;
     OutFormat  fmt;
-    FastWriter catalog, events;
-    bool       catalog_header, events_header;
+    FastWriter catalog, events, extents;
+    bool       catalog_header, events_header, extents_header;
 } ScanOpts;
+
+/* What the superblock records about the filesystem's life. Times are seconds since the epoch, 0 when never set. */
+typedef struct {
+    uint64_t mkfs_time, mount_time, write_time, check_time, kbytes_written;
+    uint64_t first_error_time, first_error_block, last_error_time, last_error_block;
+    uint32_t mount_count, state, error_count, first_error_ino, first_error_line, last_error_ino, last_error_line;
+    uint8_t  uuid[16];
+    char     label[17], last_mounted[65], first_error_func[33], last_error_func[33];
+} FsHistory;
 
 typedef struct {
     uint64_t blocks_count;
     uint32_t inodes_count, first_data_block, block_size, blocks_per_group, inodes_per_group, num_groups;
-    uint32_t inodes_per_blk, itable_blks;
+    uint32_t inodes_per_blk, itable_blks, first_ino, cluster_bits;
     uint32_t compat, incompat, ro_compat, first_meta_bg, backup_bgs[2];
     uint32_t journal_inum, orphan_file_inum, quota_inum[3];
     uint32_t csum_seed, mkfs_time;
     uint16_t inode_size, desc_size;
     bool     has_csum;             /* metadata_csum */
+    FsHistory history;
 } Ext4Super;
 
 #define BMP_NONE UINT32_MAX         /* no inode in use: there is no bitmap worth reading */
 #define BMP_BAD  (UINT32_MAX - 1U)  /* unreadable: allocation is inferred from the inodes themselves */
+#define EXT4_BG_BLOCK_UNINIT 0x0002U
 typedef struct {
-    uint64_t inode_bitmap, inode_table;
+    uint64_t block_bitmap, inode_bitmap, inode_table;
     uint32_t itable_unused, free_inodes, bmp_idx;
     uint16_t flags, _pad;
 } Ext4GroupDesc;
@@ -1156,6 +1171,8 @@ typedef struct {
 
     uint64_t    active, deleted, dirs, uninit_groups, lost_groups, not_kept, raced, unsettled, alloc_mismatch;
     uint64_t    edges, carved, orphans, journal_names, replayed_tx, unattributed_blocks;
+    uint64_t    map_files, map_rows, map_unresolved;   /* --extents-out */
+    U32Vec      reserved_data;     /* reserved inodes that hold data */
     const char *journal;           /* state, for the result line */
     bool        journal_incomplete;
 } ScanCtx;
@@ -1318,6 +1335,42 @@ static void sweep_blocks(ScanCtx *c, JobVec *jobs, SweepFn fn, void *arg) {
 }
 
 /* ---------------- Pass 0: Superblock & Group Descriptors ---------------- */
+/* A fixed-size string field of the superblock: up to the first NUL */
+static void super_string(char *dst, const uint8_t *src, size_t n) {
+    size_t len = 0;
+    while (len < n && src[len]) len++;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+/* Seconds with the 8 high bits ext4 keeps elsewhere (fs/ext4/super.c: ext4_get_tstamp) */
+static uint64_t super_time(const uint8_t *s, uint32_t lo, uint32_t hi) { return rd_le32(s + lo) | (uint64_t)s[hi] << 32; }
+
+/* The superblock's record of the filesystem's life (include/linux/ext4.h: struct ext4_super_block) */
+static void parse_history(FsHistory *h, const uint8_t *s) {
+    memset(h, 0, sizeof(*h));
+    h->mount_time       = super_time(s, 0x2C, 0x275);
+    h->write_time       = super_time(s, 0x30, 0x274);
+    h->mount_count      = rd_le16(s + 0x34);
+    h->state            = rd_le16(s + 0x3A);
+    h->check_time       = super_time(s, 0x40, 0x277);
+    memcpy(h->uuid, s + 0x68, 16);
+    super_string(h->label, s + 0x78, 16);
+    super_string(h->last_mounted, s + 0x88, 64);
+    h->mkfs_time        = super_time(s, 0x108, 0x276);
+    h->kbytes_written   = rd_le64(s + 0x178);
+    h->error_count      = rd_le32(s + 0x194);
+    h->first_error_time = super_time(s, 0x198, 0x278);
+    h->first_error_ino  = rd_le32(s + 0x19C);
+    h->first_error_block = rd_le64(s + 0x1A0);
+    super_string(h->first_error_func, s + 0x1A8, 32);
+    h->first_error_line = rd_le32(s + 0x1C8);
+    h->last_error_time  = super_time(s, 0x1CC, 0x279);
+    h->last_error_ino   = rd_le32(s + 0x1D0);
+    h->last_error_line  = rd_le32(s + 0x1D4);
+    h->last_error_block = rd_le64(s + 0x1D8);
+    super_string(h->last_error_func, s + 0x1E0, 32);
+}
+
 static int parse_super(ScanCtx *c, const uint8_t *s) {
     Ext4Super *sb = &c->sb;
     memset(sb, 0, sizeof(*sb));
@@ -1346,6 +1399,12 @@ static int parse_super(ScanCtx *c, const uint8_t *s) {
     if (sb->compat & EXT4_COMPAT_ORPHAN_FILE) sb->orphan_file_inum = rd_le32(s + 0x280);
     sb->has_csum         = (sb->ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0;
     sb->csum_seed        = (sb->incompat & EXT4_INCOMPAT_CSUM_SEED) ? rd_le32(s + 0x270) : crc32c(~0U, s + 0x68, 16);
+    sb->first_ino        = rd_le32(s + 0x4C) == 0 ? EXT4_FIRST_USER_INO : rd_le32(s + 0x54);
+    if (sb->ro_compat & EXT4_RO_COMPAT_BIGALLOC) {
+        uint32_t log_cs = rd_le32(s + 0x1C);
+        sb->cluster_bits = log_cs > log_bs && log_cs - log_bs < 32 ? log_cs - log_bs : 0;
+    }
+    parse_history(&sb->history, s);
     sb->desc_size        = 32;
     if (sb->incompat & EXT4_INCOMPAT_64BIT) {
         sb->desc_size = rd_le16(s + 0xFE);
@@ -1418,6 +1477,7 @@ static uint64_t descriptor_block(const Ext4Super *sb, uint32_t gdb, bool backup)
 static void parse_desc(const Ext4Super *sb, const uint8_t *d, Ext4GroupDesc *g, bool stale) {
     bool wide = sb->desc_size >= 64;
     memset(g, 0, sizeof(*g));
+    g->block_bitmap = rd_le32(d + 0x00) | (wide ? (uint64_t)rd_le32(d + 0x20) << 32 : 0);
     g->inode_bitmap = rd_le32(d + 0x04) | (wide ? (uint64_t)rd_le32(d + 0x24) << 32 : 0);
     g->inode_table  = rd_le32(d + 0x08) | (wide ? (uint64_t)rd_le32(d + 0x28) << 32 : 0);
     if (stale) return;
@@ -3006,7 +3066,15 @@ typedef struct { uint32_t dir, child, name, first_tx, last_tx, mark; uint8_t len
 #define JN_FAST      0x08U     /* known only from the fast-commit area */
 #define JN_PENDING   0x10U     /* created by a fast commit that has not been replayed */
 
-typedef struct { uint32_t ino, first_tx, end_tx, prev; InodeSlot s; } HistInode;   /* an inode that no longer exists */
+typedef struct { uint32_t ino, first_tx, end_tx, prev, map; InodeSlot s; } HistInode;   /* an inode that no longer exists */
+/* Block map of a deleted regular file, from the last logged copy of its inode that still had one */
+typedef struct { uint64_t size; uint32_t tx, iflags; uint8_t iblock[60]; } HistMap;
+/* One run of blocks of a deleted file. `in_use`: how many of them the block bitmaps give to something else now (-1: unknown) */
+typedef struct { uint64_t phys; int64_t in_use; uint32_t hist, logical, len; uint8_t source, unwritten; } MapRow;
+enum { SRC_INODE, SRC_EXTENT_BLOCK, SRC_EXTENT_BLOCK_NOCSUM, SRC_INDIRECT_BLOCK, SRC_EXTENT_BLOCK_DISK, SRC_UNRESOLVED };
+static const char *const MAP_SOURCES[] = { "inode", "extent_block", "extent_block_nocsum", "indirect_block", "extent_block_disk", "unresolved" };
+/* A tree node still to be found in the journal: an extent block (`level` = its depth) or an indirect block (`level` 1-3) */
+typedef struct { uint64_t blk; uint32_t hist, logical, level, best; uint8_t indirect; } MapNode;
 typedef struct { uint64_t key; uint32_t idx; } TimeRef;        /* key: inode number << 32 | first tx */
 typedef struct { TimeRef *v; size_t n; } TimeIndex;
 typedef struct { int64_t sec; uint32_t nsec; } TxTime;
@@ -3016,7 +3084,7 @@ typedef struct { uint64_t size; uint32_t tx, ino, name, dtime; uint16_t mode; ui
 static const char *const EVENT_NAMES[] = { "DIR_ENTRY_LOGGED", "DIR_ENTRY_UNLINKED", "INODE_MODIFIED", "INODE_DELETED" };
 enum { EV_LOGGED, EV_UNLINKED, EV_MODIFIED, EV_DELETED };
 
-enum { LOG_INODES, LOG_DIR_SEED, LOG_DIR_INO };                /* key: first inode / checksum seed / directory inode */
+enum { LOG_INODES, LOG_DIR_SEED, LOG_DIR_INO, LOG_OTHER };     /* key: first inode / checksum seed / directory inode / - */
 typedef struct { uint64_t blk; uint32_t tx, jb, csum, key; uint8_t kind, flags; } JLog;
 
 typedef struct {
@@ -3029,6 +3097,10 @@ typedef struct {
     CrcUnwinder unwind;
     JLog     *log;
     size_t    num_log, cap_log;
+    bool      want_maps;           /* --extents-out */
+    JLog     *other;               /* logged blocks that are neither inode tables nor directories: extent and indirect blocks */
+    size_t    num_other, cap_other;
+    PVec      maps, rows;          /* HistMap, MapRow */
     PVec      times, owners, names, hist, events, dirs, itab_crcs, live_names;
     U64Map    time_map, owner_map, owner_ino_map, name_map, hist_map, dir_map, itab_map, live_map;
     TimeIndex names_by_ino, hist_by_ino;   /* built once the journal has been read */
@@ -3135,6 +3207,41 @@ static bool allocated_now(const ScanCtx *c, uint32_t ino, const InodeSlot *s) {
     return d->bmp_idx < BMP_BAD && bitmap_bit(c->bmps + (size_t)d->bmp_idx * c->bmp_bytes, (ino - 1) % c->sb.inodes_per_group);
 }
 
+/* Does this copy of an inode still say where its data is? Deleting a file first sets its size to 0 (fs/ext4/inode.c:
+ * ext4_evict_inode), then frees its blocks and zeroes their addresses, possibly over several transactions: copies taken in
+ * between are not kept. */
+static bool block_map_used(const Ext4Super *sb, const uint8_t *raw) {
+    const uint8_t *ib = raw + 0x28;
+    uint32_t fl = rd_le32(raw + 0x20);
+    if ((fl & EXT4_INLINE_DATA_FL) || inode_isize(sb, raw) == 0) return false;
+    if (!(fl & EXT4_EXTENTS_FL)) {
+        for (int i = 0; i < 15; i++) if (rd_le32(ib + i * 4) != 0) return true;
+        return false;
+    }
+    uint32_t n = rd_le16(ib + 2), depth = rd_le16(ib + 6);
+    if (rd_le16(ib) != EXT4_EXT_MAGIC || n > 4 || depth > 5) return false;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *e = ib + 12 + i * 12;
+        if (depth > 0 ? (rd_le32(e + 4) | rd_le16(e + 8)) != 0 : (rd_le32(e + 8) | rd_le16(e + 6)) != 0 && rd_le16(e + 4) != 0) return true;
+    }
+    return false;
+}
+static void keep_map(JScan *x, HistInode *h, const uint8_t *raw) {
+    if (!block_map_used(&x->c->sb, raw)) return;
+    HistMap *m;
+    if (h->map != NONE) {
+        m = (HistMap *)pv_at(&x->maps, h->map);
+    } else {
+        if (mem_used_now() >= x->c->hard_mem) { mem_mark_exceeded(); return; }
+        if (!(m = (HistMap *)pv_add(&x->maps))) return;
+        h->map = (uint32_t)x->maps.len - 1;
+    }
+    m->size = inode_isize(&x->c->sb, raw);
+    m->tx = x->tx;
+    m->iflags = rd_le32(raw + 0x20);
+    memcpy(m->iblock, raw + 0x28, 60);
+}
+
 /* One logged version of one inode */
 static void inode_version(JScan *x, uint32_t ino, const uint8_t *raw, bool changed) {
     ScanCtx *c = x->c;
@@ -3153,7 +3260,7 @@ static void inode_version(JScan *x, uint32_t ino, const uint8_t *raw, bool chang
             if (!h || !(v = map_put(&x->hist_map, ino, NULL))) return;
             *v = idx;
             memset(h, 0, sizeof(*h));
-            h->ino = ino; h->first_tx = x->tx; h->end_tx = NONE; h->prev = prev;
+            h->ino = ino; h->first_tx = x->tx; h->end_tx = NONE; h->prev = prev; h->map = NONE;
             decode_inode(&c->sb, raw, 0, &h->s, &x->arena);
         } else if (dtime == 0) {
             uint32_t sym = h->s.symlink;
@@ -3161,6 +3268,7 @@ static void inode_version(JScan *x, uint32_t ino, const uint8_t *raw, bool chang
             h->s.symlink = sym;
         }
         if (dtime != 0) h->s.dtime = dtime;        /* keeps the size and times from before the deletion */
+        if (x->want_maps && MODE_TYPE(mode) == MODE_REG) keep_map(x, h, raw);
     }
     if (!changed || is_special_inode(&c->sb, ino, (rd_le32(raw + 0x20) & EXT4_EA_INODE_FL) ? W_FL_EA_INODE : 0)) return;
     uint64_t size = inode_isize(&c->sb, raw);
@@ -3267,6 +3375,40 @@ static bool has_dir_tail(const uint8_t *b, uint32_t bs) {
     return memcmp(b + bs - 12, tail, 8) == 0;
 }
 
+static bool push_log(JLog **v, size_t *n, size_t *cap, const JLog *e) {
+    if (*n == *cap) {
+        size_t nc = *cap ? *cap * 2 : 1024;
+        JLog *nv = (JLog *)safe_realloc(*v, *cap * sizeof(*nv), nc * sizeof(*nv));
+        if (!nv) return false;
+        *v = nv;
+        *cap = nc;
+    }
+    (*v)[(*n)++] = *e;
+    return true;
+}
+/* With --extents-out, another logged block may be an extent or indirect block of a file deleted since. Kept only if it
+ * could pass map_node_ok() at some level. */
+static bool could_be_tree_block(const Ext4Super *sb, const uint8_t *d) {
+    uint32_t bs = sb->block_size;
+    if (rd_le16(d) == EXT4_EXT_MAGIC) {
+        uint32_t n = rd_le16(d + 2), max = rd_le16(d + 4);
+        if (max == (bs - 12) / 12 && rd_le16(d + 6) <= 4 && n > 0 && n <= max) return true;
+    }
+    bool any = false;
+    for (uint32_t i = 0; i < bs / 4; i++) {
+        uint32_t p = rd_le32(d + (size_t)i * 4);
+        if (p >= sb->blocks_count) return false;
+        any = any || p != 0;
+    }
+    return any;
+}
+static void keep_other(JScan *x, JLog *e, const uint8_t *d) {
+    if (!x->want_maps || !could_be_tree_block(&x->c->sb, d)) return;
+    e->kind = LOG_OTHER;
+    e->key = 0;
+    push_log(&x->other, &x->num_other, &x->cap_other, e);
+}
+
 /* First sweep over the ring, in disk order: remember the blocks worth comparing and every directory that ever existed */
 static void log_block(JScan *x, uint32_t seq, const JTag *t, uint32_t jb, const uint8_t *data) {
     ScanCtx *c = x->c;
@@ -3284,26 +3426,22 @@ static void log_block(JScan *x, uint32_t seq, const JTag *t, uint32_t jb, const 
             if (MODE_TYPE(rd_le16(raw)) == MODE_DIR) owner_add(x, e.key + k, rd_le32(raw + 0x64), rd_le32(raw + 0x20) & EXT4_ENCRYPT_FL);
         }
     } else if (sb->has_csum) {
-        if (!has_dir_tail(d, sb->block_size)) return;
+        if (!has_dir_tail(d, sb->block_size)) { keep_other(x, &e, d); return; }
         e.kind = LOG_DIR_SEED;
         e.key = crc_unwind(&x->unwind, rd_le32(d + sb->block_size - 4), d, sb->block_size - 12);
     } else {
-        if (is_htree_node(d, sb->block_size) || is_htree_root(d, sb->block_size) || !dir_chain_intact(d, sb->block_size)) return;
+        if (is_htree_node(d, sb->block_size) || is_htree_root(d, sb->block_size) || !dir_chain_intact(d, sb->block_size)) {
+            keep_other(x, &e, d);
+            return;
+        }
         bool dot = rd_le16(d + 4) == 12 && d[6] == 1 && d[8] == '.' && d[18] == 2 && d[20] == '.' && d[21] == '.';
         job = dot ? NULL : job_at(&c->dir_jobs, t->blk);
         e.kind = LOG_DIR_INO;
         e.key = dot ? rd_le32(d) : job ? job->a : 0;
         e.flags |= dot ? 0x80U : 0;
-        if (e.key < EXT4_ROOT_INO || e.key > sb->inodes_count) return;
+        if (e.key < EXT4_ROOT_INO || e.key > sb->inodes_count) { keep_other(x, &e, d); return; }
     }
-    if (x->num_log == x->cap_log) {
-        size_t nc = x->cap_log ? x->cap_log * 2 : 1024;
-        JLog *nl = (JLog *)safe_realloc(x->log, x->cap_log * sizeof(*nl), nc * sizeof(*nl));
-        if (!nl) return;
-        x->log = nl;
-        x->cap_log = nc;
-    }
-    x->log[x->num_log++] = e;
+    push_log(&x->log, &x->num_log, &x->cap_log, &e);
 }
 static void collect_log(JScan *x) {
     Journal *j = x->j;
@@ -3339,6 +3477,7 @@ static void collect_log(JScan *x) {
     }
     x->base = x->newest - 0x7FFFFFFFU;
     for (size_t i = 0; i < x->num_log; i++) x->log[i].tx -= x->base;
+    for (size_t i = 0; i < x->num_other; i++) x->other[i].tx -= x->base;
 }
 
 static int cmp_log(const void *a, const void *b) {
@@ -3618,6 +3757,188 @@ static void write_events(JScan *x) {
     fw_flush(fw);
 }
 
+/* Rows in output order: by inode, then by file (an inode number can have held several), then by position in the file */
+static const JScan *g_sort_scan;
+static int cmp_map_row(const void *a, const void *b) {
+    const MapRow *x = (const MapRow *)a, *y = (const MapRow *)b;
+    const HistInode *hx = (const HistInode *)pv_at(&g_sort_scan->hist, x->hist), *hy = (const HistInode *)pv_at(&g_sort_scan->hist, y->hist);
+    if (hx->ino != hy->ino) return hx->ino < hy->ino ? -1 : 1;
+    if (hx->first_tx != hy->first_tx) return hx->first_tx < hy->first_tx ? -1 : 1;
+    if (x->logical != y->logical) return x->logical < y->logical ? -1 : 1;
+    if (x->source != y->source) return x->source < y->source ? -1 : 1;
+    if (x->phys != y->phys) return x->phys < y->phys ? -1 : 1;
+    return (x->len > y->len) - (x->len < y->len);
+}
+
+/* One group's part of a run: clusters [first, last] of group `group` */
+typedef struct { uint32_t group, first, last, row; } BitmapQuery;
+typedef struct { MapRow *rows; BitmapQuery *q; size_t nq; } BitmapCount;
+static int cmp_bitmap_query(const void *a, const void *b) {
+    const BitmapQuery *x = (const BitmapQuery *)a, *y = (const BitmapQuery *)b;
+    if (x->group != y->group) return x->group < y->group ? -1 : 1;
+    return (x->row > y->row) - (x->row < y->row);
+}
+static size_t first_query(const BitmapCount *bc, uint32_t group) {
+    size_t lo = 0, hi = bc->nq;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (bc->q[mid].group < group) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+static bool bitmap_count_job(ScanCtx *c, void *arg, const BlkJob *j, uint8_t *data, const uint8_t *ok) {
+    BitmapCount *bc = (BitmapCount *)arg;
+    uint32_t ratio = 1U << c->sb.cluster_bits;
+    for (uint32_t b = 0; b < j->cnt; b++) {
+        uint32_t g = j->a + b;
+        const uint8_t *bmp = data + (size_t)b * c->sb.block_size;
+        for (size_t i = first_query(bc, g); i < bc->nq && bc->q[i].group == g; i++) {
+            const BitmapQuery *q = &bc->q[i];
+            MapRow *r = &bc->rows[q->row];
+            if (r->in_use < 0) continue;
+            if (!ok[b]) { r->in_use = -1; continue; }
+            uint64_t gfirst = group_first_block(&c->sb, g), lo = r->phys, hi = r->phys + r->len;   /* [lo, hi) */
+            for (uint32_t k = q->first; k <= q->last; k++) {
+                if (!bitmap_bit(bmp, k)) continue;
+                uint64_t cs = gfirst + ((uint64_t)k << c->sb.cluster_bits), ce = cs + ratio;
+                r->in_use += (int64_t)((ce < hi ? ce : hi) - (cs > lo ? cs : lo));
+            }
+        }
+    }
+    return true;
+}
+
+/* How many blocks of each run the block bitmaps now give to something else */
+static void count_blocks_in_use(ScanCtx *c, MapRow *rows, size_t n) {
+    const Ext4Super *sb = &c->sb;
+    BitmapCount bc = { rows, NULL, 0 };
+    size_t cap = 0;
+    uint32_t bits = sb->blocks_per_group >> sb->cluster_bits;
+    if (bits > sb->block_size * 8U) bits = sb->block_size * 8U;   /* a crafted superblock: never read past the bitmap block */
+    if (bits == 0) return;
+    for (size_t i = 0; i < n; i++) {
+        MapRow *r = &rows[i];
+        if (r->source == SRC_UNRESOLVED || r->len == 0) continue;
+        r->in_use = 0;
+        uint64_t first = r->phys - sb->first_data_block, last = first + r->len - 1;
+        for (uint64_t g = first / sb->blocks_per_group; g <= last / sb->blocks_per_group; g++) {
+            if (g >= sb->num_groups) { r->in_use = -1; break; }
+            const Ext4GroupDesc *d = &c->gd[g];
+            if (d->flags & EXT4_BG_BLOCK_UNINIT) continue;   /* nothing allocated there yet */
+            if (d->block_bitmap == 0 || d->block_bitmap >= sb->blocks_count) { r->in_use = -1; break; }
+            uint64_t base = g * (uint64_t)sb->blocks_per_group;
+            uint64_t s = first > base ? first - base : 0, e = last - base < sb->blocks_per_group ? last - base : sb->blocks_per_group - 1;
+            if (bc.nq == cap) {
+                size_t nc = cap ? cap * 2 : 256;
+                BitmapQuery *nv = (BitmapQuery *)safe_realloc(bc.q, cap * sizeof(*nv), nc * sizeof(*nv));
+                if (!nv) { safe_free(bc.q, cap * sizeof(*bc.q)); return; }
+                bc.q = nv;
+                cap = nc;
+            }
+            uint32_t qs = (uint32_t)(s >> sb->cluster_bits), qe = (uint32_t)(e >> sb->cluster_bits);
+            bc.q[bc.nq++] = (BitmapQuery){ (uint32_t)g, qs, qe < bits ? qe : bits - 1, (uint32_t)i };
+        }
+    }
+    if (bc.nq) qsort(bc.q, bc.nq, sizeof(*bc.q), cmp_bitmap_query);
+    JobVec jobs = {0};
+    for (size_t i = 0; i < bc.nq; i++) {
+        if (i > 0 && bc.q[i].group == bc.q[i - 1].group) continue;
+        jobs_add(&jobs, c->gd[bc.q[i].group].block_bitmap, 1, bc.q[i].group, 1, c->run_blks);
+    }
+    sweep_blocks(c, &jobs, bitmap_count_job, &bc);
+    jobs_free(&jobs);
+    safe_free(bc.q, cap * sizeof(*bc.q));
+}
+
+static void write_extents(JScan *x) {
+    ScanCtx *c = x->c;
+    FastWriter *fw = &c->o->extents;
+    size_t n = x->rows.len;
+    if (n == 0) return;
+    MapRow *rows = (MapRow *)safe_alloc(n * sizeof(*rows), false);
+    if (!rows) return;
+    for (size_t i = 0; i < n; i++) rows[i] = *(const MapRow *)pv_at(&x->rows, i);
+    g_sort_scan = x;
+    qsort(rows, n, sizeof(*rows), cmp_map_row);
+    size_t m = 0;                                        /* runs that continue each other across two tree nodes */
+    for (size_t i = 0; i < n; i++) {
+        MapRow *last = m ? &rows[m - 1] : NULL, *r = &rows[i];
+        if (last && last->hist == r->hist && last->source == r->source && last->unwritten == r->unwritten && last->len > 0 &&
+            r->len > 0 && (uint64_t)last->logical + last->len == r->logical && last->phys + last->len == r->phys &&
+            last->len <= UINT32_MAX - r->len) {
+            last->len += r->len;
+            continue;
+        }
+        rows[m++] = *r;
+    }
+    count_blocks_in_use(c, rows, m);
+    uint32_t hist = NONE;
+    bool skip = false;
+    const char *status = "", *name = NULL;
+    size_t name_len = 0;
+    const HistMap *map = NULL;
+    const HistInode *h = NULL;
+    TxTime t = {0};
+    for (size_t i = 0; i < m && !fw->err && !g_stop; i++) {
+        const MapRow *r = &rows[i];
+        if (r->hist != hist) {
+            hist = r->hist;
+            h = (const HistInode *)pv_at(&x->hist, hist);
+            map = (const HistMap *)pv_at(&x->maps, h->map);
+            const InodeSlot *now = itab_get(&c->itab, h->ino);
+            bool used = allocated_now(c, h->ino, now);
+            if (used) {                                  /* the same file, not deleted after all? */
+                const uint8_t *raw = now ? NULL : read_raw_inode(c, h->ino);
+                skip = now ? now->generation == h->s.generation : raw && rd_le32(raw + 0x64) == h->s.generation;
+            } else {
+                skip = false;
+            }
+            status = used ? "INODE_REUSED" : "DELETED";
+            tx_time(x, map->tx, &t);
+            uint32_t jn = name_of_inode(x, h->ino, map->tx);
+            name = NULL;
+            if (jn != NONE) {
+                build_history_path(x, name_at(x, jn)->dir);
+                name = arena_str(&x->arena, name_at(x, jn)->name);
+                name_len = name_at(x, jn)->len;
+            }
+            if (!skip) c->map_files++;
+        }
+        if (skip) continue;
+        char *p = fw_reserve(fw, c->smnt_len + c->sdir_len + 4 * name_len + 256);
+        if (!p) break;
+        p = put_mem(p, c->smnt, c->smnt_len); *p++ = '\t';
+        p = put_u64(p, h->ino); *p++ = '\t';
+        p = put_u64(p, h->s.generation); *p++ = '\t';
+        p = put_str(p, status); *p++ = '\t';
+        p = put_u64(p, (uint32_t)(map->tx + x->base)); *p++ = '\t';
+        p = put_time(p, t.sec, t.nsec); *p++ = '\t';
+        p = put_u64(p, map->size); *p++ = '\t';
+        p = put_u64(p, r->logical); *p++ = '\t';
+        p = put_u64(p, r->phys); *p++ = '\t';
+        p = put_u64(p, r->len); *p++ = '\t';
+        *p++ = r->unwritten ? '1' : '0'; *p++ = '\t';
+        p = put_str(p, MAP_SOURCES[r->source]); *p++ = '\t';
+        if (r->in_use < 0) *p++ = '-';
+        else p = put_u64(p, (uint64_t)r->in_use);
+        *p++ = '\t';
+        if (name) {
+            p = put_mem(p, c->sdir, c->sdir_len);
+            if (p[-1] != '/') *p++ = '/';
+            p = put_sanitized(p, name, name_len, false);
+        } else {
+            p = put_str(p, "<inode_"); p = put_u64(p, h->ino); *p++ = '>';
+        }
+        *p++ = '\n';
+        fw_commit(fw, p);
+        c->map_rows++;
+        if (r->source == SRC_UNRESOLVED) c->map_unresolved++;
+    }
+    safe_free(rows, n * sizeof(*rows));
+    fw_flush(fw);
+}
+
 /* Matches the journal with what is listed: names that still exist need no row of their own, and a journalled deletion knows
  * more than the same name carved from slack. */
 static void match_live_names(JScan *x) {
@@ -3648,12 +3969,262 @@ static void match_live_names(JScan *x) {
     }
 }
 
+/* ---------------- JBD2 Journal: Block Maps of Deleted Files ----------------
+ * Deleting a file zeroes the block addresses in its inode and in the extent or indirect blocks below it (fs/ext4/extents.c:
+ * ext4_ext_rm_leaf, fs/ext4/indirect.c: ext4_free_branches). The journal can still hold copies from before: of the inode,
+ * kept by inode_version(), and of the tree blocks, kept by keep_other(). Only copies logged no later than the inode copy are
+ * used. An extent block also names its owner through its checksum, seeded like a directory block's by (inode, generation);
+ * an indirect block has no checksum, so it is taken on its block number alone. */
+typedef struct { MapNode *v; size_t n, cap; } MapNodes;
+
+static void nodes_push(MapNodes *q, MapNode m) {
+    if (q->n == q->cap) {
+        size_t nc = q->cap ? q->cap * 2 : 256;
+        MapNode *nv = (MapNode *)safe_realloc(q->v, q->cap * sizeof(*nv), nc * sizeof(*nv));
+        if (!nv) return;
+        q->v = nv;
+        q->cap = nc;
+    }
+    q->v[q->n++] = m;
+}
+
+/* Appends a run of blocks, extending the previous one when it continues it */
+static void add_map_row(JScan *x, uint32_t hist, uint64_t logical, uint64_t phys, uint32_t len, uint8_t source, uint8_t unwritten) {
+    if (logical > UINT32_MAX) return;
+    MapRow *last = x->rows.len ? (MapRow *)pv_at(&x->rows, x->rows.len - 1) : NULL;
+    if (last && len > 0 && last->hist == hist && last->source == source && last->unwritten == unwritten && last->len > 0 &&
+        (uint64_t)last->logical + last->len == logical && last->phys + last->len == phys && last->len <= UINT32_MAX - len) {
+        last->len += len;
+        return;
+    }
+    if (mem_used_now() >= x->c->hard_mem) { mem_mark_exceeded(); return; }
+    MapRow *r = (MapRow *)pv_add(&x->rows);
+    if (r) *r = (MapRow){ phys, -1, hist, (uint32_t)logical, len, source, unwritten };
+}
+
+/* The entries of one extent node: runs of data at depth 0, nodes to look for in the journal above it */
+static void map_extent_node(JScan *x, MapNodes *next, uint32_t hist, const uint8_t *node, uint32_t n, uint32_t depth, uint8_t source) {
+    const Ext4Super *sb = &x->c->sb;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *e = node + 12 + (size_t)i * 12;
+        if (depth == 0) {
+            uint32_t len = rd_le16(e + 4);
+            uint64_t phys = ((uint64_t)rd_le16(e + 6) << 32) | rd_le32(e + 8);
+            uint8_t unwritten = len > 32768U;
+            if (unwritten) len -= 32768U;
+            if (len == 0 || phys == 0 || phys >= sb->blocks_count) continue;
+            if (len > sb->blocks_count - phys) len = (uint32_t)(sb->blocks_count - phys);
+            add_map_row(x, hist, rd_le32(e), phys, len, source, unwritten);
+        } else {
+            uint64_t child = ((uint64_t)rd_le16(e + 8) << 32) | rd_le32(e + 4);
+            if (child != 0 && child < sb->blocks_count) nodes_push(next, (MapNode){ child, hist, rd_le32(e), depth - 1, NONE, 0 });
+        }
+    }
+}
+
+/* `count` block pointers; at `level` 0 they point to data, above to indirect blocks of that level */
+static void map_pointers(JScan *x, MapNodes *next, uint32_t hist, const uint8_t *p, uint32_t count, uint32_t level, uint64_t logical, uint8_t source) {
+    const Ext4Super *sb = &x->c->sb;
+    uint64_t span = 1, per = sb->block_size / 4;
+    for (uint32_t l = 0; l < level; l++) span *= per;
+    for (uint32_t i = 0; i < count; i++, logical += span) {
+        uint32_t ptr = rd_le32(p + (size_t)i * 4);
+        if (ptr == 0 || ptr >= sb->blocks_count || logical > UINT32_MAX) continue;
+        if (level == 0) add_map_row(x, hist, logical, ptr, 1, source, 0);
+        else nodes_push(next, (MapNode){ ptr, hist, (uint32_t)logical, level, NONE, 1 });
+    }
+}
+
+/* Is this logged copy the node that was asked for, and does it still map something? */
+static bool map_node_ok(const JScan *x, const MapNode *m, const uint8_t *d) {
+    const Ext4Super *sb = &x->c->sb;
+    uint32_t bs = sb->block_size;
+    if (m->indirect) {
+        bool any = false;
+        for (uint32_t i = 0; i < bs / 4; i++) {
+            uint32_t p = rd_le32(d + (size_t)i * 4);
+            if (p >= sb->blocks_count) return false;
+            any = any || p != 0;
+        }
+        return any;
+    }
+    uint32_t n = rd_le16(d + 2), max = rd_le16(d + 4), depth = rd_le16(d + 6);
+    if (rd_le16(d) != EXT4_EXT_MAGIC || depth != m->level || max != (bs - 12) / 12 || n == 0 || n > max) return false;
+    if (sb->has_csum) {
+        const HistInode *h = (const HistInode *)pv_at(&x->hist, m->hist);
+        size_t at = 12 + (size_t)max * 12;
+        if (crc32c(inode_seed(sb->csum_seed, h->ino, h->s.generation), d, at) != rd_le32(d + at)) return false;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *e = d + 12 + (size_t)i * 12;
+        if (depth > 0 ? (rd_le32(e + 4) | rd_le16(e + 8)) != 0 : (rd_le32(e + 8) | rd_le16(e + 6)) != 0 && rd_le16(e + 4) != 0) return true;
+    }
+    return false;
+}
+
+/* The logged copy of a node, unescaped, if it has not been overwritten since it was collected */
+static const uint8_t *other_block(JScan *x, const JLog *e) {
+    const uint8_t *d = journal_block(x->j, e->jb);
+    if (!d || !tag_csum_ok(x->j, e->tx + x->base, e->csum, d)) return NULL;
+    return unescape_block(x->j, d, e->flags);
+}
+
+typedef struct { uint32_t jb, node, other; } NodeCopy;
+static int cmp_node_copy(const void *a, const void *b) {
+    const NodeCopy *x = (const NodeCopy *)a, *y = (const NodeCopy *)b;
+    if (x->jb != y->jb) return x->jb < y->jb ? -1 : 1;
+    return (x->node > y->node) - (x->node < y->node);
+}
+static int cmp_other(const void *a, const void *b) {
+    const JLog *x = (const JLog *)a, *y = (const JLog *)b;
+    if (x->blk != y->blk) return x->blk < y->blk ? -1 : 1;
+    if (x->tx != y->tx) return x->tx < y->tx ? -1 : 1;
+    return (x->jb > y->jb) - (x->jb < y->jb);
+}
+
+/* For each node, the newest valid copy logged no later than its file's inode copy. Copies are read in journal order.
+ * With `keep`, the chosen copies are kept there (one block per node), so that they need not be read twice. */
+static void find_node_copies(JScan *x, MapNodes *q, uint8_t *keep) {
+    NodeCopy *cp = NULL;
+    size_t n = 0, cap = 0;
+    for (size_t k = 0; k < q->n; k++) {
+        MapNode *m = &q->v[k];
+        const HistInode *h = (const HistInode *)pv_at(&x->hist, m->hist);
+        uint32_t limit = ((const HistMap *)pv_at(&x->maps, h->map))->tx;
+        size_t lo = 0, hi = x->num_other;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (x->other[mid].blk < m->blk) lo = mid + 1;
+            else hi = mid;
+        }
+        for (size_t i = lo; i < x->num_other && x->other[i].blk == m->blk && x->other[i].tx <= limit; i++) {
+            if (n == cap) {
+                size_t nc = cap ? cap * 2 : 256;
+                NodeCopy *nv = (NodeCopy *)safe_realloc(cp, cap * sizeof(*nv), nc * sizeof(*nv));
+                if (!nv) { safe_free(cp, cap * sizeof(*cp)); return; }
+                cp = nv;
+                cap = nc;
+            }
+            cp[n++] = (NodeCopy){ x->other[i].jb, (uint32_t)k, (uint32_t)i };
+        }
+    }
+    if (n) qsort(cp, n, sizeof(*cp), cmp_node_copy);
+    for (size_t i = 0; i < n && !g_stop; i++) {
+        MapNode *m = &q->v[cp[i].node];
+        const JLog *e = &x->other[cp[i].other], *best = m->best != NONE ? &x->other[m->best] : NULL;
+        if (best && (best->tx > e->tx || (best->tx == e->tx && best->jb > e->jb))) continue;
+        const uint8_t *d = other_block(x, e);
+        if (d && map_node_ok(x, m, d)) {
+            m->best = cp[i].other;
+            if (keep) memcpy(keep + (size_t)cp[i].node * x->c->sb.block_size, d, x->c->sb.block_size);
+        }
+    }
+    safe_free(cp, cap * sizeof(*cp));
+}
+
+/* Extent blocks with no copy in the journal, read where they were. A whole tree block is freed without being written
+ * again (fs/ext4/extents.c: ext4_ext_rm_idx frees it with EXT4_FREE_BLOCKS_FORGET), so until the block is reused it
+ * still holds the file's extents, and its checksum still names the file. Without metadata_csum nothing says whose block
+ * it is, and indirect blocks are zeroed when they are freed (fs/ext4/indirect.c: ext4_free_branches), so neither is read. */
+typedef struct { JScan *x; NodeCopy *order; size_t n; MapNodes *cur, *next; } DiskNodes;
+static const MapNodes *g_sort_nodes;
+static int cmp_disk_node(const void *a, const void *b) {
+    const MapNode *x = &g_sort_nodes->v[((const NodeCopy *)a)->node], *y = &g_sort_nodes->v[((const NodeCopy *)b)->node];
+    if (x->blk != y->blk) return x->blk < y->blk ? -1 : 1;
+    return (((const NodeCopy *)a)->node > ((const NodeCopy *)b)->node) - (((const NodeCopy *)a)->node < ((const NodeCopy *)b)->node);
+}
+static bool disk_node_job(ScanCtx *c, void *arg, const BlkJob *j, uint8_t *data, const uint8_t *ok) {
+    DiskNodes *dn = (DiskNodes *)arg;
+    for (uint32_t b = 0; b < j->cnt; b++) {
+        const MapNode *m = &dn->cur->v[dn->order[j->a + b].node];
+        const uint8_t *d = data + (size_t)b * c->sb.block_size;
+        if (ok[b] && map_node_ok(dn->x, m, d)) map_extent_node(dn->x, dn->next, m->hist, d, rd_le16(d + 2), m->level, SRC_EXTENT_BLOCK_DISK);
+        else add_map_row(dn->x, m->hist, m->logical, m->blk, 0, SRC_UNRESOLVED, 0);
+    }
+    return true;
+}
+static void read_disk_nodes(JScan *x, DiskNodes *dn) {
+    g_sort_nodes = dn->cur;
+    qsort(dn->order, dn->n, sizeof(*dn->order), cmp_disk_node);
+    JobVec jobs = {0};
+    for (size_t i = 0; i < dn->n; i++) jobs_add(&jobs, dn->cur->v[dn->order[i].node].blk, 1, (uint32_t)i, 1, x->c->run_blks);
+    sweep_blocks(x->c, &jobs, disk_node_job, dn);
+    jobs_free(&jobs);
+}
+
+static void resolve_maps(JScan *x) {
+    const Ext4Super *sb = &x->c->sb;
+    MapNodes cur = {0}, next = {0};
+    DiskNodes disk = { x, NULL, 0, NULL, NULL };
+    for (size_t i = 0; i < x->hist.len && !mem_exceeded_now(); i++) {
+        const HistInode *h = (const HistInode *)pv_at(&x->hist, i);
+        if (h->map == NONE) continue;
+        const HistMap *m = (const HistMap *)pv_at(&x->maps, h->map);
+        if (m->iflags & EXT4_EXTENTS_FL) {
+            map_extent_node(x, &cur, (uint32_t)i, m->iblock, rd_le16(m->iblock + 2), rd_le16(m->iblock + 6), SRC_INODE);
+        } else {
+            uint64_t per = sb->block_size / 4;
+            map_pointers(x, &cur, (uint32_t)i, m->iblock, 12, 0, 0, SRC_INODE);
+            map_pointers(x, &cur, (uint32_t)i, m->iblock + 48, 1, 1, 12, SRC_INODE);
+            map_pointers(x, &cur, (uint32_t)i, m->iblock + 52, 1, 2, 12 + per, SRC_INODE);
+            map_pointers(x, &cur, (uint32_t)i, m->iblock + 56, 1, 3, 12 + per + per * per, SRC_INODE);
+        }
+    }
+    if (cur.n && x->num_other) qsort(x->other, x->num_other, sizeof(*x->other), cmp_other);
+    /* Each round goes one level down: extent trees are at most 5 deep, indirect blocks 3 */
+    for (int round = 0; round < 6 && cur.n > 0 && !g_stop && !mem_exceeded_now(); round++) {
+        size_t keep_bytes = cur.n * (size_t)sb->block_size;
+        uint8_t *keep = keep_bytes <= MAP_KEEP_BYTES && mem_used_now() + keep_bytes < x->c->hard_mem ? (uint8_t *)safe_alloc(keep_bytes, false) : NULL;
+        find_node_copies(x, &cur, keep);
+        NodeCopy *order = (NodeCopy *)safe_alloc(cur.n * sizeof(*order), false);
+        if (!order) { safe_free(keep, keep_bytes); break; }
+        for (size_t k = 0; k < cur.n; k++) {
+            uint32_t b = cur.v[k].best;
+            order[k] = (NodeCopy){ b != NONE ? x->other[b].jb : UINT32_MAX, (uint32_t)k, b };
+        }
+        qsort(order, cur.n, sizeof(*order), cmp_node_copy);
+        for (size_t i = 0; i < cur.n && !g_stop; i++) {
+            const MapNode *m = &cur.v[order[i].node];
+            const uint8_t *d = order[i].other == NONE ? NULL
+                             : keep ? keep + (size_t)order[i].node * sb->block_size : other_block(x, &x->other[order[i].other]);
+            if (!d && sb->has_csum && !m->indirect) {
+                order[disk.n++] = (NodeCopy){ 0, order[i].node, NONE };   /* look on the disk, below */
+            } else if (!d) {
+                add_map_row(x, m->hist, m->logical, m->blk, 0, SRC_UNRESOLVED, 0);
+            } else if (m->indirect) {
+                map_pointers(x, &next, m->hist, d, sb->block_size / 4, m->level - 1, m->logical, SRC_INDIRECT_BLOCK);
+            } else {
+                map_extent_node(x, &next, m->hist, d, rd_le16(d + 2), m->level, sb->has_csum ? SRC_EXTENT_BLOCK : SRC_EXTENT_BLOCK_NOCSUM);
+            }
+        }
+        if (disk.n > 0 && !g_stop) {
+            disk.order = order;
+            disk.cur = &cur;
+            disk.next = &next;
+            read_disk_nodes(x, &disk);
+        }
+        disk.n = 0;
+        safe_free(keep, keep_bytes);
+        safe_free(order, cur.n * sizeof(*order));
+        MapNodes t = cur;
+        cur = next;
+        next = t;
+        next.n = 0;
+    }
+    for (size_t k = 0; k < cur.n; k++) add_map_row(x, cur.v[k].hist, cur.v[k].logical, cur.v[k].blk, 0, SRC_UNRESOLVED, 0);
+    safe_free(cur.v, cur.cap * sizeof(*cur.v));
+    safe_free(next.v, next.cap * sizeof(*next.v));
+}
+
 static bool jscan_run(JScan *x, ScanCtx *c, Journal *j) {
     const Ext4Super *sb = &c->sb;
     memset(x, 0, sizeof(*x));
     x->c = c;
     x->j = j;
     x->emit_events = c->o->events.fp != NULL;
+    x->want_maps = c->o->extents.fp != NULL;
+    pv_init(&x->maps, sizeof(HistMap), 8);
+    pv_init(&x->rows, sizeof(MapRow), 10);
     pv_init(&x->times, sizeof(TxTime), 8);
     pv_init(&x->owners, sizeof(DirOwner), 10);
     pv_init(&x->names, sizeof(JName), 10);
@@ -3696,6 +4267,13 @@ static bool jscan_run(JScan *x, ScanCtx *c, Journal *j) {
     safe_free(x->log, x->cap_log * sizeof(*x->log));
     x->log = NULL;
     x->num_log = x->cap_log = 0;
+    if (x->want_maps && x->maps.len > 0) {
+        resolve_maps(x);
+        dbg_log("JBD2", "block maps: files=%zu other_blocks=%zu rows=%zu", x->maps.len, x->num_other, x->rows.len);
+    }
+    safe_free(x->other, x->cap_other * sizeof(*x->other));
+    x->other = NULL;
+    x->num_other = x->cap_other = 0;
     map_free(&x->dir_map);
     map_free(&x->itab_map);
     pv_free(&x->itab_crcs);
@@ -3722,11 +4300,12 @@ static void jscan_free(JScan *x) {
     safe_free(x->names_by_ino.v, x->names.len * sizeof(TimeRef));
     safe_free(x->hist_by_ino.v, x->hist.len * sizeof(TimeRef));
     for (size_t i = 0; i < x->dirs.len; i++) u32_free(&((DirVersion *)pv_at(&x->dirs, i))->names);
-    PVec *vecs[] = { &x->times, &x->owners, &x->names, &x->hist, &x->events, &x->dirs, &x->itab_crcs, &x->live_names };
+    PVec *vecs[] = { &x->times, &x->owners, &x->names, &x->hist, &x->events, &x->dirs, &x->itab_crcs, &x->live_names, &x->maps, &x->rows };
     U64Map *maps[] = { &x->time_map, &x->owner_map, &x->owner_ino_map, &x->name_map, &x->hist_map, &x->dir_map, &x->itab_map, &x->live_map };
     for (size_t i = 0; i < sizeof(vecs) / sizeof(*vecs); i++) pv_free(vecs[i]);
     for (size_t i = 0; i < sizeof(maps) / sizeof(*maps); i++) map_free(maps[i]);
     safe_free(x->log, x->cap_log * sizeof(*x->log));
+    safe_free(x->other, x->cap_other * sizeof(*x->other));
     jobs_free(&x->itables);
     arena_free(&x->arena);
     u32_free(&x->cur);
@@ -3973,6 +4552,36 @@ static void emit_orphans(ScanCtx *c) {
     }
 }
 
+/* Reserved inodes (below s_first_ino) that hold data. The root, the journal, the quota files, the orphan file and, with
+ * resize_inode, inode 7 have a use; inode 1 lists bad blocks; the others stay empty. Data in any of them is missed by every
+ * tool that lists files by name, which makes them a place to hide it. */
+static void check_reserved_inodes(ScanCtx *c) {
+    const Ext4Super *sb = &c->sb;
+    uint32_t last = sb->first_ino < 256 ? sb->first_ino : 256;   /* a crafted s_first_ino does not make every inode "reserved" */
+    for (uint32_t ino = 1; ino < last && ino <= sb->inodes_count && !g_stop; ino++) {
+        if (ino == EXT4_ROOT_INO || ino == sb->journal_inum || ino == sb->orphan_file_inum || ino == sb->quota_inum[0] ||
+            ino == sb->quota_inum[1] || ino == sb->quota_inum[2] || (ino == 7 && (sb->compat & EXT4_COMPAT_RESIZE_INODE))) continue;
+        const uint8_t *raw = read_raw_inode(c, ino);
+        if (raw && (inode_blocks(sb, raw) != 0 || inode_isize(sb, raw) != 0)) u32_push(&c->reserved_data, ino);
+    }
+}
+static void emit_reserved(ScanCtx *c) {
+    c->path.depth = 0;
+    path_join(c, "$ReservedInodes");
+    for (size_t i = 0; i < c->reserved_data.n && !c->o->catalog.err && !g_stop; i++) {
+        uint32_t ino = c->reserved_data.v[i];
+        const uint8_t *raw = read_raw_inode(c, ino);
+        if (!raw) continue;
+        InodeSlot s;
+        char name[32];
+        memset(&s, 0, sizeof(s));
+        arena_reset(&c->tmp_syms);
+        decode_inode(&c->sb, raw, bitmap_alloc(c, ino), &s, &c->tmp_syms);
+        emit_row(c, "RESERVED_INODE_DATA", " (reserved)", ino, &s, &c->tmp_syms, NULL, name,
+                 (size_t)snprintf(name, sizeof(name), "Inode-%u", ino));
+    }
+}
+
 /* Directory splits leave copies of entries behind that are still in use, and the same name can be carved more than once */
 static void drop_redundant_slack(ScanCtx *c) {
     if (c->carved == 0) return;
@@ -4016,6 +4625,7 @@ static void scan_free(ScanCtx *c) {
     map_free(&c->xa_owner);
     map_free(&c->xa_block);
     pv_free(&c->ea_blocks);
+    u32_free(&c->reserved_data);
     jobs_free(&c->sym_jobs);
     jobs_free(&c->dir_jobs);
     safe_free(c->rd.buf, (size_t)c->rd.cap * c->sb.block_size);
@@ -4074,8 +4684,31 @@ static int reload_after_replay(ScanCtx *c) {
     return rc;
 }
 
+/* A string read from the disk: any byte, so bytes from 0x80 up are written as \u00XX to keep the line valid JSON */
+static void json_bytes(FILE *f, const char *s) {
+    fputc('"', f);
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '"' || ch == '\\') fprintf(f, "\\%c", ch);
+        else if (ch < 0x20U || ch >= 0x7FU) fprintf(f, "\\u%04x", ch);
+        else fputc(ch, f);
+    }
+    fputc('"', f);
+}
+static void json_error(FILE *f, const char *key, uint64_t time, uint32_t ino, uint64_t blk, const char *func, uint32_t line) {
+    fprintf(f, ",\"%s\":{\"time\":%" PRIu64 ",\"inode\":%u,\"block\":%" PRIu64 ",\"function\":", key, time, ino, blk);
+    json_bytes(f, func);
+    fprintf(f, ",\"line\":%u}", line);
+}
+static void format_date(char out[32], uint64_t t) {
+    struct tm tm;
+    time_t tt = (time_t)t;
+    if (t == 0 || !gmtime_r(&tt, &tm) || strftime(out, 32, "%Y-%m-%dT%H:%M:%SZ", &tm) == 0) snprintf(out, 32, "never");
+}
+
 static void print_summary(ScanCtx *c, int rc, uint64_t journal_events, const char *timing) {
     const IoStats *st = &c->io.st;
+    const FsHistory *h = &c->sb.history;
     double fs_mb = (double)c->sb.blocks_count * c->sb.block_size / MIB, rd_mb = (double)st->bytes_read / MIB;
     fprintf(stderr,
             "=== [weavile] %s (%s) ===\n"
@@ -4088,6 +4721,21 @@ static void print_summary(ScanCtx *c, int rc, uint64_t journal_events, const cha
             c->active, c->deleted, c->dirs, c->alloc_mismatch, c->raced, st->torn_blocks, c->edges, c->carved, c->orphans, c->journal_names, c->o->catalog.rows,
             rd_mb, fs_mb > 0 ? rd_mb / fs_mb * 100.0 : 0.0, st->read_calls, (double)mem_peak_now() / MIB, (double)g_mem_limit / MIB,
             mem_exceeded_now() ? " [BUDGET_CAPPED]" : "", timing);
+    if (c->sb.block_size) {
+        char made[32], mounted[32], written[32], on[4 * sizeof(h->last_mounted)];
+        format_date(made, h->mkfs_time);
+        format_date(mounted, h->mount_time);
+        format_date(written, h->write_time);
+        char *o = on;                                    /* raw bytes from the disk: printable ASCII only on stderr */
+        for (const char *q = h->last_mounted; *q; q++) {
+            unsigned char ch = (unsigned char)*q;
+            if (ch >= 0x20U && ch < 0x7FU && ch != '\\') { *o++ = (char)ch; continue; }
+            o += snprintf(o, 5, "\\x%02x", ch);
+        }
+        *o = '\0';
+        fprintf(stderr, "  History: created %s, last mounted %s on '%s', last written %s, %u mounts, %.1f GiB written, %u errors\n",
+                made, mounted, on, written, h->mount_count, (double)h->kbytes_written / (1024.0 * 1024.0), h->error_count);
+    }
     if (rc == WEAVILE_EXIT_MEM) fprintf(stderr, "  [WARN] The memory cap was reached: this listing is INCOMPLETE. Raise --max-mem-mb.\n");
     if (rc == WEAVILE_EXIT_PARTIAL) fprintf(stderr, "  [WARN] Part of the metadata could not be read or understood: this listing is INCOMPLETE.\n");
 
@@ -4098,19 +4746,40 @@ static void print_summary(ScanCtx *c, int rc, uint64_t journal_events, const cha
     fprintf(stderr,
             ",\"exit\":%d,\"complete\":%s,\"live\":%s,\"journal\":\"%s\",\"replayed_tx\":%" PRIu64 ",\"rows\":%" PRIu64 ",\"journal_events\":%" PRIu64
             ",\"unreadable_blocks\":%" PRIu64 ",\"torn_dir_blocks\":%" PRIu64 ",\"bad_dir_trees\":%" PRIu64 ",\"lost_groups\":%" PRIu64
-            ",\"unattributed_journal_blocks\":%" PRIu64 ",\"unsettled_dirs\":%" PRIu64 ",\"alloc_mismatch\":%" PRIu64 ",\"memory_capped\":%s}\n",
+            ",\"unattributed_journal_blocks\":%" PRIu64 ",\"unsettled_dirs\":%" PRIu64 ",\"alloc_mismatch\":%" PRIu64 ",\"memory_capped\":%s"
+            ",\"reserved_data\":%zu,\"block_map_files\":%" PRIu64 ",\"block_map_unresolved\":%" PRIu64,
             rc, rc == WEAVILE_EXIT_OK ? "true" : "false", c->live ? "true" : "false", c->journal, c->replayed_tx, c->o->catalog.rows, journal_events,
             st->unreadable_blocks, st->torn_blocks, st->bad_nodes, c->lost_groups, c->unattributed_blocks, c->unsettled, c->alloc_mismatch,
-            mem_exceeded_now() ? "true" : "false");
+            mem_exceeded_now() ? "true" : "false", c->reserved_data.n, c->map_files, c->map_unresolved);
+    if (c->sb.block_size) {
+        const uint8_t *u = h->uuid;
+        fprintf(stderr, ",\"filesystem\":{\"uuid\":\"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\",\"label\":",
+                u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+        json_bytes(stderr, h->label);
+        fprintf(stderr, ",\"created\":%" PRIu64 ",\"last_mount\":%" PRIu64 ",\"last_write\":%" PRIu64 ",\"last_check\":%" PRIu64
+                ",\"mount_count\":%u,\"last_mounted_on\":", h->mkfs_time, h->mount_time, h->write_time, h->check_time, h->mount_count);
+        json_bytes(stderr, h->last_mounted);
+        fprintf(stderr, ",\"kbytes_written\":%" PRIu64 ",\"cleanly_unmounted\":%s,\"errors_detected\":%s,\"error_count\":%u",
+                h->kbytes_written, (h->state & 1U) ? "true" : "false", (h->state & 2U) ? "true" : "false", h->error_count);
+        if (h->first_error_time)
+            json_error(stderr, "first_error", h->first_error_time, h->first_error_ino, h->first_error_block, h->first_error_func, h->first_error_line);
+        if (h->last_error_time)
+            json_error(stderr, "last_error", h->last_error_time, h->last_error_ino, h->last_error_block, h->last_error_func, h->last_error_line);
+        fputc('}', stderr);
+    }
+    fputs("}\n", stderr);
 }
 
 static void write_headers(ScanOpts *o) {
     static const char catalog[] = "mount\tstatus\tinode\tmode\tflags\tuid\tgid\tlinks\tsize\tatime\tmtime\tctime\tcrtime\tdtime\tpath\tsymlink_target"
                                   "\tgeneration\tblocks\txattrs\n";
     static const char events[] = "mount\ttx_seq\tcommit_ts\tevent\tinode\tmode\tsize\tdtime\tpath\n";
+    static const char extents[] = "mount\tinode\tgeneration\tstatus\ttx_seq\tcommit_ts\tsize\tlogical_block\tphysical_block\tblocks\tunwritten"
+                                  "\tsource\tblocks_in_use\tpath\n";
     char *p;
     if (o->fmt == FMT_TSV && !o->catalog_header && (p = fw_reserve(&o->catalog, sizeof(catalog)))) { fw_commit(&o->catalog, put_str(p, catalog)); o->catalog_header = true; }
     if (!o->events_header && (p = fw_reserve(&o->events, sizeof(events)))) { fw_commit(&o->events, put_str(p, events)); o->events_header = true; }
+    if (!o->extents_header && (p = fw_reserve(&o->extents, sizeof(extents)))) { fw_commit(&o->extents, put_str(p, extents)); o->extents_header = true; }
 }
 
 /* Scans one filesystem. `want_dev` is the device number the mount table promises (0 = do not check). */
@@ -4239,6 +4908,7 @@ static int scan_target(const char *dev, const char *mnt, bool live, dev_t want_d
     }
     if (c->sym_jobs.n > 0) dbg_log("PASS1", "sweeping %zu slow-symlink block(s)", c->sym_jobs.n);
     sweep_blocks(c, &c->sym_jobs, symlink_job, NULL);
+    check_reserved_inodes(c);
     t_p1 = ms_since(&t);
     dbg_log("PASS1", "done in %.4fs: active=%" PRIu64 " deleted=%" PRIu64 " dirs=%" PRIu64 " spilled=%" PRIu64 " dir_jobs=%zu ram=%.2f MiB",
             t_p1, c->active, c->deleted, c->dirs, c->not_kept, c->dir_jobs.n, (double)mem_used_now() / MIB);
@@ -4283,6 +4953,10 @@ static int scan_target(const char *dev, const char *mnt, bool live, dev_t want_d
                 write_events(x);
                 dbg_log("JBD2", "wrote %" PRIu64 " chronological journal event rows", x->event_rows);
             }
+            if (!g_stop && o->extents.fp) {
+                write_extents(x);
+                dbg_log("JBD2", "wrote %" PRIu64 " block map rows for %" PRIu64 " deleted files", c->map_rows, c->map_files);
+            }
             c->escape_pipe = o->fmt == FMT_BODYFILE;
         }
     }
@@ -4301,6 +4975,7 @@ static int scan_target(const char *dev, const char *mnt, bool live, dev_t want_d
         emit_edges(c);
         if (x && x->names_by_ino.v) emit_journal_names(x);
         emit_orphans(c);
+        emit_reserved(c);
         fw_flush(&o->catalog);
         dbg_log("PASS3", "catalog flushed: emitted=%" PRIu64 " journal_names=%" PRIu64 " orphans=%" PRIu64 " peak_ram=%.2f MiB",
                 o->catalog.rows - rows_before, c->journal_names, c->orphans, (double)mem_peak_now() / MIB);
@@ -4317,9 +4992,18 @@ static int scan_target(const char *dev, const char *mnt, bool live, dev_t want_d
                 "%" PRIu64 " blocks of unknown directories, %" PRIu64 " events\n",
                 (double)j.len * j.bs / MIB, j.fd == j.direct_fd ? "O_DIRECT" : "buffered", x->commits, x->dir_blocks, x->inode_blocks, x->names.len,
                 c->unattributed_blocks, x->event_rows);
+        if (o->extents.fp) {
+            fprintf(stderr, "  [MAPS] %" PRIu64 " deleted files with a block map: %" PRIu64 " runs, %" PRIu64 " tree blocks not found in the journal\n",
+                    c->map_files, c->map_rows - c->map_unresolved, c->map_unresolved);
+        }
+    }
+    if (c->reserved_data.n) {
+        fprintf(stderr, "  [WARN] %zu reserved inode(s) hold data, listed as RESERVED_INODE_DATA under $ReservedInodes (inode %u%s). "
+                "Inode 1 lists bad blocks; the others should be empty\n",
+                c->reserved_data.n, c->reserved_data.v[0], c->reserved_data.n > 1 ? ", ..." : "");
     }
 out:
-    if (o->catalog.err || o->events.err) rc = WEAVILE_EXIT_ERR;
+    if (o->catalog.err || o->events.err || o->extents.err) rc = WEAVILE_EXIT_ERR;
     if (rc == WEAVILE_EXIT_MEM && timing[0] == 'a') fprintf(stderr, "  [ERR][MEM] The memory cap is too small to even start on %s\n", dev);
     o->catalog.rows -= rows_before;
     print_summary(c, rc, x ? x->event_rows : 0, timing);
@@ -4487,6 +5171,7 @@ static void usage(const char *prog) {
             "  --format tsv|bodyfile|none         Catalog output format (default: tsv)\n"
             "  -o <file|->                        Catalog output file or '-' for stdout (default: stdout)\n"
             "  --events-out <file>                Write the chronological JBD2 journal event log to a file\n"
+            "  --extents-out <file>               Write where deleted files' data was, from the journal (block maps)\n"
             "  --debug                            Print live step-by-step triage progress to stderr\n\n"
             "Exit codes: 0 complete, 1 error, 2 memory cap reached, 3 access denied, 4 interrupted, 5 incomplete (unreadable metadata)\n",
             prog, prog, prog);
@@ -4533,7 +5218,7 @@ int main(int argc, char **argv) {
     g_debug = false;
     bool all = false, be_nice = true;
     uint64_t mem_mb = 0, v = 0;
-    const char *mount = NULL, *dev = NULL, *catalog_path = "-", *events_path = NULL;
+    const char *mount = NULL, *dev = NULL, *catalog_path = "-", *events_path = NULL, *extents_path = NULL;
     ScanOpts o = { .forensic = true, .do_jbd2 = true, .threads = 1, .fmt = FMT_TSV };
 
     for (int i = 1; i < argc; i++) {
@@ -4543,6 +5228,7 @@ int main(int argc, char **argv) {
         else if (arg && strcmp(a, "--device") == 0) dev = arg;
         else if (arg && strcmp(a, "-o") == 0) catalog_path = arg;
         else if (arg && strcmp(a, "--events-out") == 0) events_path = arg;
+        else if (arg && strcmp(a, "--extents-out") == 0) extents_path = arg;
         else if (arg && strcmp(a, "--max-mem-mb") == 0) ok = parse_number(arg, 1U << 24, &mem_mb);
         else if (arg && strcmp(a, "--max-mbps") == 0) { ok = parse_number(arg, 1U << 24, &v); o.max_bytes_per_sec = v * MIB; }
         else if (arg && strcmp(a, "--sync-timeout") == 0) { ok = parse_number(arg, 86400, &v); o.sync_timeout = (int)v; }
@@ -4572,8 +5258,14 @@ int main(int argc, char **argv) {
     }
     if (!all && !mount && !dev) { usage(argv[0]); return WEAVILE_EXIT_ERR; }
     if (!o.forensic && events_path) { fprintf(stderr, "[ERR] --events-out needs the journal, which --active-only skips\n"); return WEAVILE_EXIT_ERR; }
-    if (o.fmt != FMT_NONE && events_path && strcmp(catalog_path, "-") == 0 && strcmp(events_path, "-") == 0) {
-        fprintf(stderr, "[ERR] Cannot write both catalog output (-o -) and --events-out - to stdout\n");
+    if (extents_path && (!o.forensic || !o.do_jbd2)) {
+        fprintf(stderr, "[ERR] --extents-out needs the journal, which --active-only and --no-jbd2 skip\n");
+        return WEAVILE_EXIT_ERR;
+    }
+    int to_stdout = (o.fmt != FMT_NONE && strcmp(catalog_path, "-") == 0) + (events_path && strcmp(events_path, "-") == 0) +
+                    (extents_path && strcmp(extents_path, "-") == 0);
+    if (to_stdout > 1) {
+        fprintf(stderr, "[ERR] Cannot write more than one of the catalog (-o), --events-out and --extents-out to stdout\n");
         return WEAVILE_EXIT_ERR;
     }
 
@@ -4591,9 +5283,11 @@ int main(int argc, char **argv) {
     apply_host_safety_controls(be_nice);
 
     int rc = WEAVILE_EXIT_OK;
-    if ((o.fmt != FMT_NONE && !open_output(&o.catalog, catalog_path)) || (events_path && !open_output(&o.events, events_path))) {
+    if ((o.fmt != FMT_NONE && !open_output(&o.catalog, catalog_path)) || (events_path && !open_output(&o.events, events_path)) ||
+        (extents_path && !open_output(&o.extents, extents_path))) {
         fw_close(&o.catalog);
         fw_close(&o.events);
+        fw_close(&o.extents);
         return mem_exceeded_now() ? WEAVILE_EXIT_MEM : WEAVILE_EXIT_ERR;
     }
     write_headers(&o);
@@ -4633,7 +5327,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[ERR] No mounted ext2/3/4 filesystems discovered in /proc/self/mountinfo\n");
         rc = WEAVILE_EXIT_ERR;
     } else {
-        for (size_t i = 0; i < n && !g_stop && !o.catalog.err && !o.events.err; i++) {
+        for (size_t i = 0; i < n && !g_stop && !o.catalog.err && !o.events.err && !o.extents.err; i++) {
             bool dup = false;
             for (size_t k = 0; k < i; k++) if (m[k].devno == m[i].devno) dup = true;
             if (!dup) rc = worse(rc, scan_target(m[i].dev, m[i].mnt, m[i].rw, m[i].devno, &o));
@@ -4643,5 +5337,6 @@ int main(int argc, char **argv) {
     free(m);
     bool ok = fw_close(&o.catalog);
     ok = fw_close(&o.events) && ok;
+    ok = fw_close(&o.extents) && ok;
     return ok ? rc : WEAVILE_EXIT_ERR;
 }

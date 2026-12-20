@@ -16,7 +16,7 @@
 #include <sys/mman.h>
 
 static int run_scan(int fd, const char *fmt, bool xattrs) {
-    char path[64], *argv[16];
+    char path[64], *argv[20];
     int argc = 0;
     snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
     argv[argc++] = (char *)"weavile";
@@ -27,6 +27,8 @@ static int run_scan(int fd, const char *fmt, bool xattrs) {
     argv[argc++] = (char *)"-o";
     argv[argc++] = (char *)"/dev/null";
     argv[argc++] = (char *)"--events-out";
+    argv[argc++] = (char *)"/dev/null";
+    argv[argc++] = (char *)"--extents-out";
     argv[argc++] = (char *)"/dev/null";
     argv[argc++] = (char *)"--no-nice";
     argv[argc++] = (char *)"--max-mem-mb";

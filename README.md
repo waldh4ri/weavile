@@ -46,14 +46,15 @@ sudo ./out/weavile --mount / --active-only --threads 4 -o active.tsv   # files i
 sudo ./out/weavile --mount / --format bodyfile -o disk.body   # for mactime, Plaso, Timesketch
 sudo ./out/weavile --mount / --xattrs -o catalog.tsv          # every extended attribute, not only capabilities
 ./out/weavile --device disk.raw -o catalog.tsv --events-out events.tsv  # offline image or e2image -r
+./out/weavile --device disk.raw -o catalog.tsv --extents-out deleted_blocks.tsv  # where deleted files' data was
 python3 python/weavile_scan.py --device disk.raw -o catalog.tsv         # same output, no compiler
 ```
 
 Remote triage without writing to the target's disks: `ssh root@target '/dev/shm/weavile --all -o -' | zstd -3 > target.tsv.zst` (use an executable path where `/dev/shm` is `noexec`).
 
-**Exit code:** `0` complete, `1` error, `2` memory cap reached, `3` permission denied, `4` interrupted, `5` incomplete (unreadable or corrupt metadata). Each target also ends with one `WEAVILE_RESULT {json}` line on `stderr`, with the counters behind that verdict.
+**Exit code:** `0` complete, `1` error, `2` memory cap reached, `3` permission denied, `4` interrupted, `5` incomplete (unreadable or corrupt metadata). Each target also ends with one `WEAVILE_RESULT {json}` line on `stderr`, with the counters behind that verdict and the superblock's history: creation, last mount and where, bytes written, and the first and last errors the kernel recorded.
 
-**Statuses:** `ACTIVE`, `ACTIVE_ALLOC_MISMATCH` (named and in use, but the bitmap says free), `DELETED_SLACK`, `DELETED_JBD2_RECOVERED`, `FORMER_NAME_JBD2`, `UNLINKED_OPEN_JBD2`, `ORPHAN_ACTIVE`, `ORPHAN_DELETED` and a few more. Every column and status is described in [docs/OUTPUT_FORMAT.md](docs/OUTPUT_FORMAT.md).
+**Statuses:** `ACTIVE`, `ACTIVE_ALLOC_MISMATCH` (named and in use, but the bitmap says free), `DELETED_SLACK`, `DELETED_JBD2_RECOVERED`, `FORMER_NAME_JBD2`, `UNLINKED_OPEN_JBD2`, `ORPHAN_ACTIVE`, `ORPHAN_DELETED`, `RESERVED_INODE_DATA` (data hidden in a reserved inode) and a few more. Every column and status is described in [docs/OUTPUT_FORMAT.md](docs/OUTPUT_FORMAT.md).
 
 ## What it reads
 
@@ -64,6 +65,9 @@ Remote triage without writing to the target's disks: `ssh root@target '/dev/shm/
 | Directory blocks (linear, HTree, inline) | names and parents | `ACTIVE`, `DELETED_INODE` |
 | Directory slack (`rec_len`) | entries removed but not wiped (Linux before 5.13, directory splits) | `DELETED_SLACK` |
 | JBD2 journal and fast commits | older copies of directory and inode blocks | `DELETED_JBD2_*`, `FORMER_NAME_JBD2`, `UNLINKED_OPEN_JBD2`, journal events |
+| Journaled inodes and extent/indirect blocks, freed extent blocks | the block maps of deleted files, checked by checksum | `--extents-out`: where each deleted file's data was, and how much is overwritten |
+| Reserved inodes (1-10) | data where there should be none | `RESERVED_INODE_DATA` (`$ReservedInodes/Inode-N`) |
+| Superblock | creation, mounts, last mount point, bytes written, recorded errors | `filesystem` in `WEAVILE_RESULT` |
 | Inodes no name points to | the inode alone | `ORPHAN_ACTIVE`, `ORPHAN_DELETED` (`$OrphanFiles/OrphanFile-N`) |
 
 ## How it works
